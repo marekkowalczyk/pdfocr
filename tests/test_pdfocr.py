@@ -120,7 +120,7 @@ def test_help():
 def test_missing_input_file(tmp_path):
     result = run(["nonexistent.pdf"], env=env_without_api_key(tmp_path))
     assert result.returncode == EX_NOINPUT
-    assert "does not exist" in result.stderr
+    assert "not found" in result.stderr
 
 
 def test_missing_api_key(tmp_path, no_real_dotenv):
@@ -158,12 +158,42 @@ def test_batch_continues_past_a_failing_file(tmp_path):
     """With multiple inputs, one missing file shouldn't stop the others
     from being attempted — and the overall exit code is generic (1),
     not the specific single-file code."""
+    good = tmp_path / "good.pdf"
+    good.write_bytes(b"%PDF-1.4\n%%EOF")
     result = run(
-        ["missing-1.pdf", "missing-2.pdf"], env=env_without_api_key(tmp_path)
+        ["missing-1.pdf", str(good), "-f"],
+        env=env_without_api_key(tmp_path),
+        cwd=tmp_path,
     )
     assert result.returncode == 1
     assert "missing-1.pdf" in result.stderr
-    assert "missing-2.pdf" in result.stderr
+    assert "not found" in result.stderr
+
+
+def test_rejects_non_pdf(tmp_path):
+    note = tmp_path / "note.txt"
+    note.write_text("hi")
+    result = run([str(note), "-f"], env=env_without_api_key(tmp_path))
+    assert result.returncode == EX_NOINPUT
+    assert "not a PDF" in result.stderr
+
+
+def test_expands_quoted_glob(tmp_path, no_real_dotenv):
+    (tmp_path / "a.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+    (tmp_path / "b.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+    (tmp_path / "c.txt").write_text("x")
+    # Glob expands to two PDFs; then missing API key proves both were accepted.
+    result = run(["*.pdf"], env=env_without_api_key(tmp_path), cwd=tmp_path)
+    assert result.returncode == EX_CONFIG
+    assert "MISTRAL_API_KEY" in result.stderr
+    assert "matched no files" not in result.stderr
+    assert "not a PDF" not in result.stderr
+
+
+def test_empty_glob(tmp_path):
+    result = run(["*.pdf", "-f"], env=env_without_api_key(tmp_path), cwd=tmp_path)
+    assert result.returncode == EX_NOINPUT
+    assert "matched no files" in result.stderr
 
 
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")
