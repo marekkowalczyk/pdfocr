@@ -280,7 +280,7 @@ def main():
                         help="Fast path: extract the embedded text layer with pdftotext "
                              "instead of calling the OCR API. Outputs plain .txt, needs no "
                              "API key. You decide when the PDF's text layer is trustworthy.")
-    parser.add_argument("--version", action="version", version=f"pdfocr {VERSION}")
+    parser.add_argument("-V", "--version", action="version", version=f"pdfocr {VERSION}")
     args = parser.parse_args()
 
     configure_logging(verbose=args.verbose, quiet=args.quiet)

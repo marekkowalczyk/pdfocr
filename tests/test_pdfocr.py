@@ -111,6 +111,12 @@ def test_version():
     assert script_version() in result.stdout
 
 
+def test_version_short_flag():
+    result = run(["-V"])
+    assert result.returncode == EX_OK
+    assert script_version() in result.stdout
+
+
 def test_help():
     result = run(["--help"])
     assert result.returncode == EX_OK

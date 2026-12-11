@@ -34,7 +34,7 @@ pdfocr input.pdf --images     # include base64-encoded images in output
 pdfocr input.pdf -f           # fast: extract the embedded text layer, no OCR (see below)
 pdfocr a.pdf b.pdf -o         # batch: process multiple files, each auto-derived
 pdfocr - < input.pdf          # read a single PDF from stdin
-pdfocr --version              # print version and exit
+pdfocr -V                     # print version and exit (also --version)
 ```
 
 ### Fast mode (`-f` / `--fast`)
