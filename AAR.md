@@ -2,6 +2,20 @@
 
 Continuous improvement log. Each session ends with a brief review: what went well, what didn't go well, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
 
+## 2026-12-13 — Multi-backend OCR, `--describe`, use-case presets, and v1.6.0 release
+
+**What went well:**
+- Locked the three design choices cleanly before editing (`--backend digital` with optional PyMuPDF alongside unchanged `-f`/`pdftotext`; Mistral default + Datalab/Chandra `--backend chandra` + `--model`; native `--describe` inlined in Markdown, deferring standalone `manifest.json` VLM enrichment to `BACKLOG.md`).
+- Shipped PR #5 (`v1.5.0`: `--backend mistral|chandra|digital`, `--model`, `--describe`) and PR #6 (`v1.6.0`: `-p`/`--preset` `text|digital|ocr|best` + plain-language "Which preset should I use?" guide in `README.md`), expanding the black-box CLI test suite to 64 passing tests (2 real-API tests skipped).
+- Caught and worked around a PyMuPDF bug where spaces in `TMPDIR` break `image_path` by falling back to `/tmp`.
+- Tagged and published `v1.6.0` on GitHub and updated `marekkowalczyk/pdftools` (`v1.1.4`: `VERSIONS` pin, `pdftools doctor` checks for optional `pymupdf` + `imgcrush`, `README.md`, `docs/index.html`, `CHANGELOG.md`).
+
+**What didn't go well:**
+- Left the `pdfocr` release tag and `pdftools` BOM bump out of the initial wrap-up until the user asked whether `pdftools` had been updated.
+
+**What we'll do differently:**
+- Whenever a user-facing `pdfocr` release lands on `master`, proactively follow up in the same sitting with the git tag, GitHub Release, and `pdftools` BOM + `doctor` + docs update.
+
 ## 2026-12-13 — Images sidecar + manifest + `--crush` (v1.4.0), OCR model survey
 
 **What went well:**
