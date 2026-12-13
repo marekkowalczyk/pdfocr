@@ -1,18 +1,14 @@
 # Next Session
 
-**Merged to `master` as v1.4.0** (PR #3, 2026-12-13; not yet tagged/released on GitHub).
+**Released on GitHub as [`v1.6.0`](https://github.com/marekkowalczyk/pdfocr/releases/tag/v1.6.0)** (2026-12-13, pinned in `pdftools` [`v1.1.4`](https://github.com/marekkowalczyk/pdftools/releases/tag/v1.1.4)).
 
-v1.4.0 fixes `--images` to materialize decoded images into a sibling
-`<output-stem>.images/` directory with a bounding-box `manifest.json` (pixel +
-normalized `[0, 1]` coordinates and `page_dimensions`), rewrites Markdown image
-links to point into that directory, requires `-o`, and adds an opt-in `--crush`
-flag to run `imgcrush` (`--no-backup --no-cache --quiet`) on extracted images
-before replacing the sidecar directory.
+`v1.6.0` ships multi-backend extraction (`-b`/`--backend mistral|chandra|digital`, `--model`), inline figure descriptions (`--describe`), sidecar `<output-stem>.images/` + `manifest.json` + `--crush`, and one-flag use-case presets (`-p`/`--preset text|digital|ocr|best`) with a plain-language selection guide in `README.md` (64 passing black-box tests, 2 real-API tests skipped).
 
 Next concrete steps when picking back up:
-- Tag and publish the `v1.4.0` GitHub Release (and update the `pdftools` BOM pin if ready).
-- Optionally run a real-book smoke test (`pdfocr book.pdf -o --images --crush`) and inspect `imgcrush --dry-run` savings on Mistral's JPEG crops.
-- If exploring a second OCR backend, see the 2026-12-13 alternatives survey in `BACKLOG.md` (shortlist: Datalab `Convert` balanced/accurate, LandingAI `DPT-3`, or local MinerU 2.5-Pro / Chandra OCR 2) and run 10–20 hard PDFs side by side before scoping `--backend`.
+- On macOS, run `pdftools update && pdftools doctor pdfocr` to pull `v1.6.0` and verify optional dependencies.
+- Optionally install PyMuPDF (`~/repos/pdfocr/.venv/bin/pip install pymupdf`, AGPL-3.0) for `-p digital` / `-b digital` and add `DATALAB_API_KEY` to `.env` for `-p best` / `-b chandra`.
+- Smoke-test `-p digital`, `-p ocr`, and `-p best` (plus `--crush`) on real documents and compare output quality.
+- Revisit the standalone `manifest.json` VLM enricher in `BACKLOG.md` if native `--describe` annotations need richer figure descriptions or structured SVG/Mermaid reconstructions.
 
 ## System note
 
