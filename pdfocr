@@ -11,19 +11,24 @@ if os.path.exists(_venv_python) and os.path.realpath(sys.prefix) != os.path.real
     os.execv(_venv_python, [_venv_python] + sys.argv)
 
 import argparse
+import base64
+import binascii
 import glob as globmod
 import json
-import requests
 import logging
+import re
+import shutil
 import signal
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path
+import requests
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 MAX_ERROR_DETAIL_LEN = 300
 
@@ -256,6 +261,193 @@ def derive_output_filename(input_file, fast=False):
     return f"{input_file}{tail}"
 
 
+def derive_images_dir(output_filename):
+    base, ext = os.path.splitext(output_filename)
+    if ext == ".images":
+        return f"{output_filename}.images"
+    return f"{base}.images"
+
+
+def _decode_image_base64(raw_b64):
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        _, b64_data = raw_b64.split(",", 1)
+    else:
+        b64_data = raw_b64
+    cleaned = "".join(b64_data.split())
+    try:
+        return base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise OcrError(f"Invalid base64 image data from OCR API: {e}", EX_PROTOCOL)
+
+
+def _sanitize_image_filename(img_id, sequence):
+    name = os.path.basename(img_id or "")
+    if not name or name in (".", ".."):
+        return f"img-{sequence}.bin"
+    return name
+
+
+def _is_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _rewrite_markdown_image_links(markdown, rewrites):
+    id_counts = {}
+    for raw_id, _ in rewrites:
+        id_counts[raw_id] = id_counts.get(raw_id, 0) + 1
+    for raw_id, rel_link in rewrites:
+        pattern = re.compile(
+            r'(!\[[^\]]*\]\()' + re.escape(raw_id) + r'((?:\s+"[^"]*")?\))'
+        )
+        count = 1 if id_counts[raw_id] > 1 else 0
+        markdown = pattern.sub(
+            lambda m, target=rel_link: f"{m.group(1)}{target}{m.group(2)}",
+            markdown,
+            count=count,
+        )
+    return markdown
+
+
+def assemble_ocr_output(ocr_response, include_images=False, sidecar_dir=None,
+                        source_name=None, markdown_name=None):
+    pages = ocr_response.get("pages", [])
+    if not pages:
+        logging.error("No pages returned from OCR.")
+        return "", [], None
+
+    logger.debug(f"OCR complete: {len(pages)} page(s) processed.")
+    if not include_images:
+        return "\n".join(page.get("markdown", "") for page in pages), [], None
+
+    sidecar_dirname = os.path.basename(sidecar_dir) if sidecar_dir else None
+    assembled_pages = []
+    image_files = []
+    manifest_images = []
+    used_filenames = set()
+    sequence = 0
+
+    for fallback_idx, page in enumerate(pages):
+        page_idx = page.get("index", fallback_idx)
+        dims = page.get("dimensions")
+        page_dims = dims if isinstance(dims, dict) else None
+        page_md = page.get("markdown", "")
+        page_rewrites = []
+
+        for img in page.get("images") or []:
+            raw_id = img.get("id") or f"img-{sequence}"
+            raw_b64 = img.get("image_base64")
+            saved_filename = None
+
+            if raw_b64:
+                img_bytes = _decode_image_base64(raw_b64)
+                candidate = _sanitize_image_filename(raw_id, sequence)
+                if candidate in used_filenames:
+                    candidate = f"page{page_idx}_{candidate}"
+                if candidate in used_filenames:
+                    stem, ext = os.path.splitext(candidate)
+                    candidate = f"{stem}_{sequence}{ext}"
+                used_filenames.add(candidate)
+                saved_filename = candidate
+                image_files.append((saved_filename, img_bytes))
+
+                if sidecar_dirname:
+                    encoded_dir = urllib.parse.quote(sidecar_dirname, safe="-._~")
+                    encoded_file = urllib.parse.quote(saved_filename, safe="-._~")
+                    page_rewrites.append((raw_id, f"{encoded_dir}/{encoded_file}"))
+            else:
+                logger.warning(
+                    f"Image '{raw_id}' on page {page_idx} had no image_base64 payload; skipping file write."
+                )
+
+            coords = {
+                k: img.get(k)
+                for k in ("top_left_x", "top_left_y", "bottom_right_x", "bottom_right_y")
+            }
+            bbox = coords if any(v is not None for v in coords.values()) else None
+
+            bbox_normalized = None
+            if (
+                bbox is not None
+                and all(_is_number(v) for v in bbox.values())
+                and page_dims is not None
+                and _is_number(page_dims.get("width"))
+                and _is_number(page_dims.get("height"))
+                and page_dims["width"] > 0
+                and page_dims["height"] > 0
+            ):
+                w = page_dims["width"]
+                h = page_dims["height"]
+                bbox_normalized = {
+                    "x0": round(bbox["top_left_x"] / w, 6),
+                    "y0": round(bbox["top_left_y"] / h, 6),
+                    "x1": round(bbox["bottom_right_x"] / w, 6),
+                    "y1": round(bbox["bottom_right_y"] / h, 6),
+                }
+
+            entry = {
+                "id": raw_id,
+                "file": saved_filename,
+                "page": page_idx,
+                "sequence": sequence,
+                "bbox": bbox,
+                "bbox_normalized": bbox_normalized,
+                "page_dimensions": page_dims,
+            }
+            if img.get("image_annotation") is not None:
+                entry["annotation"] = img["image_annotation"]
+            manifest_images.append(entry)
+            sequence += 1
+
+        if page_rewrites:
+            page_md = _rewrite_markdown_image_links(page_md, page_rewrites)
+        assembled_pages.append(page_md)
+
+    manifest = None
+    if manifest_images:
+        manifest = {
+            "source": source_name,
+            "markdown": markdown_name,
+            "model": ocr_response.get("model"),
+            "images": manifest_images,
+        }
+
+    return "\n".join(assembled_pages), image_files, manifest
+
+
+def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None, manifest=None):
+    tmp_dir = None
+    try:
+        if sidecar_dir is not None and manifest is not None:
+            if os.path.exists(sidecar_dir) and not os.path.isdir(sidecar_dir):
+                raise OSError(
+                    f"Cannot create images directory '{sidecar_dir}': a file exists at that path."
+                )
+            parent_dir = os.path.dirname(os.path.abspath(sidecar_dir))
+            tmp_dir = tempfile.mkdtemp(prefix=".pdfocr-images-", dir=parent_dir)
+            for filename, img_bytes in image_files or []:
+                with open(os.path.join(tmp_dir, filename), "wb") as f:
+                    f.write(img_bytes)
+            manifest_path = os.path.join(tmp_dir, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+                f.write("\n")
+        elif sidecar_dir is not None:
+            logger.debug("No images returned by OCR; skipping sidecar directory.")
+
+        with open(out_filename, "w", encoding="utf-8") as f:
+            f.write(ocr_text)
+
+        if tmp_dir is not None:
+            if os.path.isdir(sidecar_dir):
+                shutil.rmtree(sidecar_dir)
+            os.rename(tmp_dir, sidecar_dir)
+            tmp_dir = None
+            logger.debug(f"Wrote {len(image_files or [])} image(s) and manifest to {sidecar_dir}")
+    finally:
+        if tmp_dir and os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def extract_text_layer(file_path):
     """Fast path: pull the PDF's embedded text layer via pdftotext, no OCR/API.
 
@@ -278,7 +470,8 @@ def extract_text_layer(file_path):
     return result.stdout.decode("utf-8", "replace")
 
 
-def process_pdf(file_path, include_images=False):
+def process_pdf(file_path, include_images=False, sidecar_dir=None,
+                source_name=None, markdown_name=None):
     session = create_session()
     file_id = None
     try:
@@ -304,14 +497,16 @@ def process_pdf(file_path, include_images=False):
         logger.debug("Processing OCR...")
         try:
             ocr_response = process_ocr(signed_url, session, include_images=include_images)
-            pages = ocr_response.get("pages", [])
-            if not pages:
-                logging.error("No pages returned from OCR.")
-                return ""
-            logger.debug(f"OCR complete: {len(pages)} page(s) processed.")
-            return "\n".join(page.get("markdown", "") for page in pages)
         except requests.exceptions.RequestException as e:
             raise OcrError(f"Error processing OCR: {format_request_error(e)}", EX_UNAVAILABLE)
+
+        return assemble_ocr_output(
+            ocr_response,
+            include_images=include_images,
+            sidecar_dir=sidecar_dir,
+            source_name=source_name,
+            markdown_name=markdown_name,
+        )
     finally:
         if file_id:
             delete_file(file_id, session)
@@ -399,7 +594,8 @@ def main():
     parser.add_argument("-q", "--quiet", action="store_true",
                         help="Suppress all output except errors.")
     parser.add_argument("--images", action="store_true",
-                        help="Include base64-encoded images in OCR output.")
+                        help="Extract images into a sibling <output>.images/ directory with a "
+                             "bounding-box manifest.json and rewrite Markdown links. Requires -o/--output.")
     parser.add_argument("-f", "--fast", action="store_true",
                         help="Fast path: extract the embedded text layer with pdftotext "
                              "instead of calling the OCR API. Outputs plain .txt, needs no "
@@ -415,6 +611,10 @@ def main():
 
     if args.fast and args.images:
         logging.error("--images has no effect with --fast (no OCR is performed).")
+        sys.exit(EX_USAGE)
+
+    if args.images and args.output is None:
+        logging.error("--images requires -o/--output to write the sidecar images directory.")
         sys.exit(EX_USAGE)
 
     pdf_files, expand_failed = expand_pdf_args(args.pdf_files)
@@ -443,12 +643,33 @@ def main():
 
     exit_code = 1 if expand_failed else EX_OK
     for pdf_file in pdf_files:
+        out_filename = None
+        sidecar_dir = None
+        if args.output is not None:
+            out_filename = (
+                derive_output_filename(pdf_file, fast=args.fast)
+                if args.output == "AUTO"
+                else args.output
+            )
+            if args.images:
+                sidecar_dir = derive_images_dir(out_filename)
+
         read_path, cleanup = resolve_input(pdf_file)
+        image_files = []
+        manifest = None
         try:
             if args.fast:
                 ocr_text = extract_text_layer(read_path)
             else:
-                ocr_text = process_pdf(read_path, include_images=args.images)
+                source_name = "-" if pdf_file == "-" else os.path.basename(pdf_file)
+                markdown_name = os.path.basename(out_filename) if out_filename else None
+                ocr_text, image_files, manifest = process_pdf(
+                    read_path,
+                    include_images=args.images,
+                    sidecar_dir=sidecar_dir,
+                    source_name=source_name,
+                    markdown_name=markdown_name,
+                )
         except OcrError as e:
             logging.error(str(e))
             exit_code = e.code if len(args.pdf_files) == 1 else 1
@@ -457,14 +678,18 @@ def main():
             if cleanup:
                 cleanup()
 
-        if args.output is not None:
-            out_filename = derive_output_filename(pdf_file, fast=args.fast) if args.output == "AUTO" else args.output
+        if out_filename is not None:
             try:
-                with open(out_filename, "w", encoding="utf-8") as f:
-                    f.write(ocr_text)
+                write_outputs(
+                    out_filename,
+                    ocr_text,
+                    sidecar_dir=sidecar_dir,
+                    image_files=image_files,
+                    manifest=manifest,
+                )
                 logger.debug(f"OCR output written to {out_filename}")
             except OSError as e:
-                logging.error(f"Error writing to file {out_filename}: {e}")
+                logging.error(f"Error writing output for {out_filename}: {e}")
                 exit_code = EX_CANTCREAT if len(args.pdf_files) == 1 else 1
                 continue
         else:

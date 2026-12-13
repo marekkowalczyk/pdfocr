@@ -30,12 +30,32 @@ pdfocr input.pdf -o           # output to input-ocr.md (auto-derived)
 pdfocr input.pdf -o out.md    # output to specific file
 pdfocr input.pdf -v           # verbose progress output
 pdfocr input.pdf -q           # suppress all output except errors
-pdfocr input.pdf --images     # include base64-encoded images in output
+pdfocr input.pdf -o --images  # extract images + manifest.json alongside Markdown
 pdfocr input.pdf -f           # fast: extract the embedded text layer, no OCR (see below)
 pdfocr a.pdf b.pdf -o         # batch: process multiple files, each auto-derived
 pdfocr - < input.pdf          # read a single PDF from stdin
 pdfocr -V                     # print version and exit (also --version)
 ```
+
+### Images (`--images`)
+
+Pass `--images` together with `-o` (either auto-derived `-o` or explicit `-o out.md`)
+to save the images detected by Mistral OCR instead of leaving dangling
+`![img-N.jpeg](img-N.jpeg)` placeholders in the Markdown:
+
+- Decoded image files are written to a sibling `<output-stem>.images/` directory
+  (for example `input-ocr.md` → `input-ocr.images/`, `out.md` → `out.images/`,
+  `stdin-ocr.md` → `stdin-ocr.images/`). Re-running replaces an existing sidecar
+  directory cleanly so stale files don't linger.
+- Image links in the Markdown are rewritten to relative paths pointing into the
+  sidecar directory (e.g. `![img-0.jpeg](input-ocr.images/img-0.jpeg)`).
+- A `manifest.json` file is written inside the sidecar directory recording each
+  image's `id`, `file`, 0-indexed `page`, document-order `sequence`, pixel `bbox`
+  (`top_left_x`, `top_left_y`, `bottom_right_x`, `bottom_right_y`), normalized
+  `[0, 1]` `bbox_normalized` (`x0`, `y0`, `x1`, `y1`), and `page_dimensions`
+  (`width`, `height`, `dpi`).
+- If the OCR response contains no images, no empty sidecar directory is created.
+- `--images` requires `-o` (exit 64 otherwise) and cannot be combined with `-f`.
 
 ### Fast mode (`-f` / `--fast`)
 
