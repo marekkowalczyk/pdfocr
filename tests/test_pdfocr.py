@@ -1821,6 +1821,147 @@ def test_digital_backend_missing_pymupdf_exits_unavailable(tmp_path, monkeypatch
     assert "pip install pymupdf" in str(exc_info.value)
 
 
+# --- Preset (-p / --preset) tests ---
+
+
+def test_help_lists_all_presets():
+    res = run(["--help"])
+    assert res.returncode == EX_OK
+    assert "--preset" in res.stdout
+    for name in ("text", "digital", "ocr", "best"):
+        assert name in res.stdout
+
+
+def test_preset_text_writes_txt_and_allows_output_override(tmp_path):
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    pdf = tmp_path / "memo.pdf"
+    make_minimal_pdf(pdf)
+    env = env_without_api_key(tmp_path)
+    env["PDFOCR_BACKEND"] = "chandra"
+
+    res = run([str(pdf), "-p", "text"], env=env)
+    assert res.returncode == EX_OK, res.stderr
+    assert "Hello World" in (tmp_path / "memo.txt").read_text(encoding="utf-8")
+
+    custom = tmp_path / "custom.txt"
+    res2 = run([str(pdf), "-p", "text", "-o", str(custom)], env=env)
+    assert res2.returncode == EX_OK, res2.stderr
+    assert "Hello World" in custom.read_text(encoding="utf-8")
+
+
+def test_preset_digital_writes_md_and_extracts_images(tmp_path):
+    pytest.importorskip("pymupdf")
+    pdf = tmp_path / "deck.pdf"
+    make_born_digital_pdf(pdf, include_raster=True, include_vector=False)
+    env = env_without_api_key(tmp_path)
+    env["PDFOCR_BACKEND"] = "chandra"
+
+    res = run([str(pdf), "-p", "digital"], env=env)
+    assert res.returncode == EX_OK, res.stderr
+    assert (tmp_path / "deck.md").is_file()
+    assert (tmp_path / "deck.images" / "img-0.png").is_file()
+    assert (tmp_path / "deck.images" / "manifest.json").is_file()
+
+
+def test_preset_ocr_runs_mistral_images_describe_and_supports_overrides(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    ann_json = json.dumps({
+        "image_type": "photo",
+        "short_description": "Product photo",
+        "summary": "Front view of the device.",
+    })
+    ocr_response = {
+        "model": "mistral-ocr-4-0",
+        "pages": [
+            {
+                "index": 0,
+                "markdown": "![img-0.jpeg](img-0.jpeg)",
+                "images": [
+                    {
+                        "id": "img-0.jpeg",
+                        "image_base64": base64.b64encode(b"jpg").decode("ascii"),
+                        "image_annotation": ann_json,
+                    }
+                ],
+            }
+        ],
+    }
+
+    server, base_url, state = make_stub_mistral_server(ocr_response)
+    try:
+        out_md = tmp_path / "custom.md"
+        res = run(
+            [str(pdf), "-p", "ocr", "--model", "mistral-ocr-4-0", "-o", str(out_md)],
+            env=env_with_stub_api(tmp_path, base_url),
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    req = state["ocr_requests"][0]
+    assert req["model"] == "mistral-ocr-4-0"
+    assert req["include_image_base64"] is True
+    assert "bbox_annotation_format" in req
+    md = out_md.read_text(encoding="utf-8")
+    assert "![Product photo](custom.images/img-0.jpeg)" in md
+    assert "> **[Image (photo)]:** Front view of the device." in md
+    assert (tmp_path / "custom.images" / "img-0.jpeg").read_bytes() == b"jpg"
+
+
+def test_preset_best_runs_chandra_accurate_and_allows_mode_override(tmp_path):
+    pdf = tmp_path / "hard.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    server, base_url, state = make_stub_datalab_server(
+        poll_responses=[
+            {
+                "status": "complete",
+                "success": True,
+                "markdown": "![](_page_0_Fig.jpeg)",
+                "images": {
+                    "_page_0_Fig.jpeg": base64.b64encode(b"fig").decode("ascii"),
+                },
+            }
+        ]
+    )
+    try:
+        res = run([str(pdf), "-p", "best"], env=env_with_datalab(tmp_path, base_url))
+        res2 = run(
+            [str(pdf), "-p", "best", "--model", "balanced"],
+            env=env_with_datalab(tmp_path, base_url),
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    assert res2.returncode == EX_OK, res2.stderr
+    assert state["submits"][0]["fields"]["mode"] == "accurate"
+    assert state["submits"][0]["fields"]["disable_image_extraction"] == "false"
+    assert state["submits"][0]["fields"]["disable_image_captions"] == "false"
+    assert state["submits"][1]["fields"]["mode"] == "balanced"
+    assert (tmp_path / "hard-ocr.md").is_file()
+    assert (tmp_path / "hard-ocr.images" / "_page_0_Fig.jpeg").read_bytes() == b"fig"
+
+
+def test_preset_conflicts_rejected(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    env = env_without_api_key(tmp_path)
+
+    for bad_args in (
+        [str(pdf), "-p", "text", "-b", "mistral"],
+        [str(pdf), "-p", "text", "--images"],
+        [str(pdf), "-p", "ocr", "-f"],
+        [str(pdf), "-p", "digital", "--describe"],
+        [str(pdf), "-p", "digital", "--model", "foo"],
+        [str(pdf), "-p", "best", "--model", "lite"],
+    ):
+        res = run(bad_args, env=env)
+        assert res.returncode == EX_USAGE, f"expected EX_USAGE for {bad_args}, got {res.returncode}: {res.stderr}"
+
+
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")
 def test_real_ocr(tmp_path):
     pdf_path = tmp_path / "hello.pdf"
