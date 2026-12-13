@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 BACKENDS = ("mistral", "chandra", "digital")
 DEFAULT_MISTRAL_MODEL = "mistral-ocr-latest"
@@ -38,6 +38,30 @@ DATALAB_MODES = ("accurate", "balanced", "fast", "lite")
 DEFAULT_DATALAB_MODE = "accurate"
 DEFAULT_DATALAB_POLL_INTERVAL = 1.0
 DEFAULT_DATALAB_POLL_TIMEOUT = 600.0
+
+PRESETS = {
+    "text": {
+        "fast": True,
+        "output": "AUTO",
+    },
+    "digital": {
+        "backend": "digital",
+        "output": "AUTO",
+        "images": True,
+    },
+    "ocr": {
+        "backend": "mistral",
+        "output": "AUTO",
+        "images": True,
+        "describe": True,
+    },
+    "best": {
+        "backend": "chandra",
+        "output": "AUTO",
+        "images": True,
+        "describe": True,
+    },
+}
 
 MISTRAL_BBOX_ANNOTATION_FORMAT = {
     "type": "json_schema",
@@ -1139,12 +1163,37 @@ def expand_pdf_args(raw_args):
     return out, had_failure
 
 
+def apply_preset(args):
+    """Expand a named preset into defaults on args without clobbering explicit flags."""
+    if not args.preset:
+        return
+    preset = PRESETS[args.preset]
+    if preset.get("fast"):
+        args.fast = True
+    if "backend" in preset and args.backend is None:
+        args.backend = preset["backend"]
+    if "output" in preset and args.output is None:
+        args.output = preset["output"]
+    if preset.get("images"):
+        args.images = True
+    if preset.get("describe"):
+        args.describe = True
+    summary = ", ".join(f"{k}={v}" for k, v in preset.items())
+    logger.debug(f"Applying preset '{args.preset}': {summary}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Extract text from a PDF as Markdown using Mistral OCR, Datalab Chandra, or PyMuPDF."
     )
     parser.add_argument("pdf_files", nargs="+", metavar="pdf_file",
                         help="PDF path(s) or glob patterns. Use '-' to read a single PDF from stdin.")
+    parser.add_argument("-p", "--preset", choices=tuple(PRESETS), default=None,
+                        help="Use-case preset bundling common flags (explicit flags override). "
+                             "text: -f -o (plain .txt); "
+                             "digital: -b digital -o --images (born-digital .md + figures); "
+                             "ocr: -b mistral -o --images --describe (LLM-ready OCR); "
+                             "best: -b chandra -o --images --describe (highest-accuracy OCR).")
     parser.add_argument("-b", "--backend", choices=BACKENDS, default=None,
                         help="Extraction backend: mistral (default, Mistral OCR), chandra "
                              "(Datalab Convert API), or digital (local born-digital Markdown via "
@@ -1179,6 +1228,7 @@ def main():
     args = parser.parse_args()
 
     configure_logging(verbose=args.verbose, quiet=args.quiet)
+    apply_preset(args)
 
     if args.pdf_files.count("-") > 1:
         logging.error("stdin ('-') can only be used once.")

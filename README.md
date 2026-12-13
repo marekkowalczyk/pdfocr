@@ -32,6 +32,26 @@ Set keys in `~/.env` (global) or a `.env` in the working directory. See `.env.ex
 
 ## Usage
 
+### Which preset should I use? (`-p` / `--preset`)
+
+Presets bundle common flag combinations for everyday use cases. Any explicit flag
+(such as `-o custom.md`, `--model balanced`, or `--crush`) overrides or extends the preset:
+
+| What you have / want | Command | Expands to | Output |
+| --- | --- | --- | --- |
+| Clean digital PDF, just want raw plain text fast (free, offline) | `pdfocr doc.pdf -p text` | `-f -o` | `doc.txt` |
+| Born-digital PDF (Word/Docs/slides/papers) -> Markdown + figures (free, offline) | `pdfocr doc.pdf -p digital` | `-b digital -o --images` | `doc.md` (+ `doc.images/` if any) |
+| Standard scanned PDF -> LLM-ready Markdown with figures saved & described | `pdfocr scan.pdf -p ocr` | `-b mistral -o --images --describe` | `scan-ocr.md` (+ `scan-ocr.images/`) |
+| Hard scan, handwriting, or dense forms/tables -> highest accuracy + figures & captions | `pdfocr scan.pdf -p best` | `-b chandra -o --images --describe` | `scan-ocr.md` (+ `scan-ocr.images/`) |
+
+Common add-ons on top of any preset:
+- Add `--crush` to compress extracted images with `imgcrush` (`pdfocr book.pdf -p ocr --crush`).
+- Add `-o out.md` to choose an explicit output filename (`pdfocr doc.pdf -p digital -o notes.md`).
+- Add `--model balanced` with `-p best` to trade top accuracy for lower Datalab cost (`pdfocr scan.pdf -p best --model balanced`).
+- Pass `-v` to see the exact expanded flags logged at debug level.
+
+### Individual flags & examples
+
 ```bash
 pdfocr input.pdf                      # Mistral OCR to stdout (default)
 pdfocr input.pdf -o                   # output to input-ocr.md (auto-derived)
