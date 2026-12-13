@@ -1,6 +1,23 @@
 # After Action Review
 
-Continuous improvement log. Each session ends with a brief review: what went well, what didn't, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
+Continuous improvement log. Each session ends with a brief review: what went well, what didn't go well, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
+
+## 2026-12-13 — Images sidecar + manifest + `--crush` (v1.4.0), OCR model survey
+
+**What went well:**
+- Fixed the `--images` data-loss bug cleanly in PR #3: decoded `image_base64` (data URI or raw) into `<output-stem>.images/`, rewrote Markdown links (URL-encoding spaces/special chars), sanitized paths against traversal, disambiguated duplicate IDs, and emitted `manifest.json` with pixel + normalized `[0, 1]` bounding boxes and `page_dimensions` (`width`, `height`, `dpi`).
+- Staged image writes and `manifest.json` in a sibling temp directory before writing Markdown and swapping the sidecar directory, preventing stale leftovers on re-run and preserving existing files on any decode, disk, or `imgcrush` error.
+- Added opt-in `--crush` (mirroring `-f`/`pdftotext` explicitness) with fail-fast `shutil.which("imgcrush")` validation before calling Mistral OCR, passing `--no-backup --no-cache --quiet --` on image paths only.
+- Reused `MISTRAL_API_BASE` from PR #2 to add 17 black-box CLI tests against a stdlib HTTP stub server (42 passed, 2 skipped total).
+- Captured the late-2026 OCR alternatives survey (Datalab/Chandra 2.6, LandingAI DPT-3, Reducto r-1, Gemini, PaddleOCR-VL-1.8, MinerU 2.5-Pro, Chandra OCR 2) in `BACKLOG.md` for future `--backend` scoping.
+
+**What didn't go well:**
+- Branched from a slightly stale local `master` snapshot that predated PR #2, producing an initial merge conflict on PR #3; caught immediately on PR mergeability check and resolved cleanly by rebasing onto `origin/master` and reusing PR #2's `_api_url` / `format_request_error` helpers.
+- The first run of `test_crush_missing_binary_fails_before_api_call` set `PATH` to an empty directory, which hid `python3` from `#!/usr/bin/env python3` (exit 127 instead of `EX_UNAVAILABLE`); fixed by symlinking `python3` into the isolated `PATH` directory.
+
+**What we'll do differently:**
+- Always `git fetch origin master` before cutting a feature branch in cloud environments so new commits on `master` are incorporated from the start.
+- When testing missing external binaries via an isolated `PATH`, keep `python3` available in that `PATH` so the shebang re-exec still runs.
 
 ## 2026-07-24 — Fast path (`-f`/`--fast`), v1.3.0
 
