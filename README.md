@@ -31,6 +31,7 @@ pdfocr input.pdf -o out.md    # output to specific file
 pdfocr input.pdf -v           # verbose progress output
 pdfocr input.pdf -q           # suppress all output except errors
 pdfocr input.pdf -o --images  # extract images + manifest.json alongside Markdown
+pdfocr input.pdf -o --images --crush  # also compress extracted images via imgcrush
 pdfocr input.pdf -f           # fast: extract the embedded text layer, no OCR (see below)
 pdfocr a.pdf b.pdf -o         # batch: process multiple files, each auto-derived
 pdfocr - < input.pdf          # read a single PDF from stdin
@@ -56,6 +57,12 @@ to save the images detected by Mistral OCR instead of leaving dangling
   (`width`, `height`, `dpi`).
 - If the OCR response contains no images, no empty sidecar directory is created.
 - `--images` requires `-o` (exit 64 otherwise) and cannot be combined with `-f`.
+- Pass `--crush` alongside `--images` to run
+  [`imgcrush`](https://github.com/marekkowalczyk/imgcrush)
+  (`--no-backup --no-cache --quiet`) on the extracted image files before moving
+  the sidecar directory into place. `imgcrush` is an optional runtime dependency
+  — if it is not on `PATH`, `--crush` exits 69 (`EX_UNAVAILABLE`) before calling
+  the OCR API.
 
 ### Fast mode (`-f` / `--fast`)
 

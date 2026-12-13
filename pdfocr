@@ -414,7 +414,28 @@ def assemble_ocr_output(ocr_response, include_images=False, sidecar_dir=None,
     return "\n".join(assembled_pages), image_files, manifest
 
 
-def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None, manifest=None):
+def crush_images(image_paths):
+    if not image_paths:
+        return
+    cmd = ["imgcrush", "--no-backup", "--no-cache", "--quiet", "--", *image_paths]
+    try:
+        subprocess.run(cmd, capture_output=True, check=True)
+    except FileNotFoundError:
+        raise OcrError(
+            "imgcrush not found. Install imgcrush (e.g. 'go install github.com/marekkowalczyk/imgcrush@latest').",
+            EX_UNAVAILABLE,
+        )
+    except subprocess.CalledProcessError as e:
+        msg = (
+            e.stderr.decode("utf-8", "replace").strip()
+            or e.stdout.decode("utf-8", "replace").strip()
+            or f"imgcrush exited {e.returncode}"
+        )
+        raise OcrError(f"imgcrush failed: {msg}", EX_UNAVAILABLE)
+
+
+def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None,
+                  manifest=None, crush=False):
     tmp_dir = None
     try:
         if sidecar_dir is not None and manifest is not None:
@@ -424,9 +445,15 @@ def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None, ma
                 )
             parent_dir = os.path.dirname(os.path.abspath(sidecar_dir))
             tmp_dir = tempfile.mkdtemp(prefix=".pdfocr-images-", dir=parent_dir)
+            staged_image_paths = []
             for filename, img_bytes in image_files or []:
-                with open(os.path.join(tmp_dir, filename), "wb") as f:
+                img_path = os.path.join(tmp_dir, filename)
+                with open(img_path, "wb") as f:
                     f.write(img_bytes)
+                staged_image_paths.append(img_path)
+            if crush and staged_image_paths:
+                logger.debug(f"Compressing {len(staged_image_paths)} image(s) with imgcrush...")
+                crush_images(staged_image_paths)
             manifest_path = os.path.join(tmp_dir, "manifest.json")
             with open(manifest_path, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, indent=2)
@@ -596,6 +623,9 @@ def main():
     parser.add_argument("--images", action="store_true",
                         help="Extract images into a sibling <output>.images/ directory with a "
                              "bounding-box manifest.json and rewrite Markdown links. Requires -o/--output.")
+    parser.add_argument("--crush", action="store_true",
+                        help="Compress extracted images in-place with imgcrush "
+                             "(--no-backup --no-cache --quiet). Requires --images.")
     parser.add_argument("-f", "--fast", action="store_true",
                         help="Fast path: extract the embedded text layer with pdftotext "
                              "instead of calling the OCR API. Outputs plain .txt, needs no "
@@ -611,6 +641,10 @@ def main():
 
     if args.fast and args.images:
         logging.error("--images has no effect with --fast (no OCR is performed).")
+        sys.exit(EX_USAGE)
+
+    if args.crush and not args.images:
+        logging.error("--crush requires --images.")
         sys.exit(EX_USAGE)
 
     if args.images and args.output is None:
@@ -637,6 +671,12 @@ def main():
             sys.exit(EX_CONFIG)
         HEADERS["Authorization"] = f"Bearer {api_key}"
         HEADERS["Accept"] = "application/json"
+
+    if args.crush and shutil.which("imgcrush") is None:
+        logging.error(
+            "imgcrush not found. Install imgcrush (e.g. 'go install github.com/marekkowalczyk/imgcrush@latest')."
+        )
+        sys.exit(EX_UNAVAILABLE)
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -686,8 +726,13 @@ def main():
                     sidecar_dir=sidecar_dir,
                     image_files=image_files,
                     manifest=manifest,
+                    crush=args.crush,
                 )
                 logger.debug(f"OCR output written to {out_filename}")
+            except OcrError as e:
+                logging.error(str(e))
+                exit_code = e.code if len(args.pdf_files) == 1 else 1
+                continue
             except OSError as e:
                 logging.error(f"Error writing output for {out_filename}: {e}")
                 exit_code = EX_CANTCREAT if len(args.pdf_files) == 1 else 1

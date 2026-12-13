@@ -8,11 +8,12 @@ Fast text-layer path (`-f`/`--fast`, via `pdftotext`) shipped in v1.3.0
 check — it is *not* the automatic "skip OCR when the text layer is good"
 idea, which would need a garbage-detection heuristic and remains unscoped.
 
-Images sidecar + bounding-box manifest (`--images` with `-o`) shipped in v1.4.0
-(2026-12-13): decodes `image_base64` into `<output-stem>.images/`, rewrites
-Markdown image links to point there, writes `manifest.json` with per-image
-pixel/normalized bounding boxes and page dimensions, requires `-o`, and replaces
-existing sidecar directories cleanly on re-run.
+Images sidecar + bounding-box manifest (`--images` with `-o`, plus optional
+`--crush` via `imgcrush`) shipped in v1.4.0 (2026-12-13): decodes
+`image_base64` into `<output-stem>.images/`, rewrites Markdown image links to
+point there, writes `manifest.json` with per-image pixel/normalized bounding
+boxes and page dimensions, requires `-o`, and replaces existing sidecar
+directories cleanly on re-run.
 
 Remaining ideas below are unscoped — not yet committed to, just captured for
 future consideration.

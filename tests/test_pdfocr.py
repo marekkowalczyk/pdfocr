@@ -1036,6 +1036,188 @@ def test_without_images_flag_creates_no_sidecar(tmp_path):
     assert not (tmp_path / "plain-ocr.images").exists()
 
 
+def make_fake_imgcrush(bin_dir, script_body):
+    bin_dir.mkdir(exist_ok=True)
+    exe = bin_dir / "imgcrush"
+    exe.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+    exe.chmod(0o755)
+    return exe
+
+
+def test_crush_requires_images(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    result = run([str(pdf), "-o", "--crush"], env=env_without_api_key(tmp_path))
+    assert result.returncode == EX_USAGE
+    assert "--images" in result.stderr
+
+
+def test_crush_missing_binary_fails_before_api_call(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    minimal_bin = tmp_path / "minimal-bin"
+    minimal_bin.mkdir()
+    (minimal_bin / "python3").symlink_to(sys.executable)
+
+    server, base_url, state = make_stub_mistral_server({"pages": []})
+    try:
+        env = env_with_stub_api(tmp_path, base_url)
+        env["PATH"] = str(minimal_bin)
+        result = run([str(pdf), "-o", "--images", "--crush"], env=env)
+    finally:
+        server.shutdown()
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "imgcrush not found" in result.stderr
+    assert state["uploads"] == 0
+
+
+def test_crush_invokes_imgcrush_on_extracted_images_only(tmp_path):
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    log_path = tmp_path / "imgcrush-argv.json"
+    bin_dir = tmp_path / "bin"
+    make_fake_imgcrush(
+        bin_dir,
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+Path({str(log_path)!r}).write_text(json.dumps(args), encoding="utf-8")
+idx = args.index("--")
+for p in args[idx + 1:]:
+    path = Path(p)
+    path.write_bytes(b"crushed:" + path.read_bytes())
+""",
+    )
+
+    ocr_response = {
+        "model": "mistral-ocr-latest",
+        "pages": [
+            {
+                "index": 0,
+                "markdown": "![img-0.jpeg](img-0.jpeg)\n![img-1.png](img-1.png)",
+                "dimensions": {"width": 100, "height": 100, "dpi": 72},
+                "images": [
+                    {
+                        "id": "img-0.jpeg",
+                        "top_left_x": 0,
+                        "top_left_y": 0,
+                        "bottom_right_x": 50,
+                        "bottom_right_y": 50,
+                        "image_base64": "data:image/jpeg;base64,"
+                        + base64.b64encode(b"raw-jpeg").decode("ascii"),
+                    },
+                    {
+                        "id": "img-1.png",
+                        "top_left_x": 50,
+                        "top_left_y": 50,
+                        "bottom_right_x": 100,
+                        "bottom_right_y": 100,
+                        "image_base64": "data:image/png;base64,"
+                        + base64.b64encode(b"raw-png").decode("ascii"),
+                    },
+                ],
+            }
+        ],
+    }
+
+    server, base_url, _ = make_stub_mistral_server(ocr_response)
+    try:
+        env = env_with_stub_api(tmp_path, base_url)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        result = run([str(pdf), "-o", "--images", "--crush"], env=env)
+    finally:
+        server.shutdown()
+
+    assert result.returncode == EX_OK, result.stderr
+    argv = json.loads(log_path.read_text(encoding="utf-8"))
+    assert argv[:4] == ["--no-backup", "--no-cache", "--quiet", "--"]
+    passed_names = [Path(p).name for p in argv[4:]]
+    assert passed_names == ["img-0.jpeg", "img-1.png"]
+    assert "manifest.json" not in passed_names
+
+    sidecar = tmp_path / "book-ocr.images"
+    assert (sidecar / "img-0.jpeg").read_bytes() == b"crushed:raw-jpeg"
+    assert (sidecar / "img-1.png").read_bytes() == b"crushed:raw-png"
+    manifest = json.loads((sidecar / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["images"]) == 2
+    assert (tmp_path / "book-ocr.md").is_file()
+
+
+def test_crush_failure_exits_unavailable_and_preserves_existing_sidecar(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    sidecar = tmp_path / "doc-ocr.images"
+    sidecar.mkdir()
+    (sidecar / "keep.jpeg").write_bytes(b"original")
+
+    bin_dir = tmp_path / "bin"
+    make_fake_imgcrush(
+        bin_dir,
+        """
+import sys
+sys.stderr.write("corrupt image stream\\n")
+sys.exit(1)
+""",
+    )
+
+    ocr_response = {
+        "model": "mistral-ocr-latest",
+        "pages": [
+            {
+                "index": 0,
+                "markdown": "![img-0.jpeg](img-0.jpeg)",
+                "images": [{"id": "img-0.jpeg", "image_base64": base64.b64encode(b"x").decode("ascii")}],
+            }
+        ],
+    }
+
+    server, base_url, _ = make_stub_mistral_server(ocr_response)
+    try:
+        env = env_with_stub_api(tmp_path, base_url)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        result = run([str(pdf), "-o", "--images", "--crush"], env=env)
+    finally:
+        server.shutdown()
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "imgcrush failed: corrupt image stream" in result.stderr
+    assert (sidecar / "keep.jpeg").read_bytes() == b"original"
+    assert not (tmp_path / "doc-ocr.md").exists()
+
+
+def test_crush_zero_images_skips_imgcrush(tmp_path):
+    pdf = tmp_path / "prose.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    marker = tmp_path / "called"
+    bin_dir = tmp_path / "bin"
+    make_fake_imgcrush(
+        bin_dir,
+        f"""
+from pathlib import Path
+Path({str(marker)!r}).write_text("should not run")
+""",
+    )
+
+    ocr_response = {
+        "model": "mistral-ocr-latest",
+        "pages": [{"index": 0, "markdown": "Text only.", "images": []}],
+    }
+
+    server, base_url, _ = make_stub_mistral_server(ocr_response)
+    try:
+        env = env_with_stub_api(tmp_path, base_url)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        result = run([str(pdf), "-o", "--images", "--crush"], env=env)
+    finally:
+        server.shutdown()
+
+    assert result.returncode == EX_OK, result.stderr
+    assert not marker.exists()
+    assert not (tmp_path / "prose-ocr.images").exists()
+
+
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")
 def test_real_ocr(tmp_path):
     pdf_path = tmp_path / "hello.pdf"
