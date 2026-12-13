@@ -34,6 +34,79 @@ annotations (at a higher $5/1000-page tier, vs. $4/1000 standard). Not
 needed today, but could be added as an opt-in flag (similar to `--images`)
 if a future use case wants structured output instead of plain markdown.
 
+### Pluggable `--backend` / alternative OCR models (research snapshot: 2026-12-13)
+
+Baseline: Mistral OCR 4.1 (`mistral-ocr-latest`) costs $4 / 1,000 pages
+($2 batch), scores ~89.2–89.5 on OmniParseBench (text ~82.6–82.8, tables
+~91.3–91.9, layout ~93.8), and returns image crops + pixel bounding boxes
+(`top_left_x/y`, `bottom_right_x/y`) plus `page.dimensions` on standard calls.
+
+#### Hosted APIs (drop-in candidates)
+
+- **Datalab (`Convert` API, powered by Chandra 2.6)** — strongest overall
+  accuracy/cost upgrade. Leads OmniParseBench at 94.1–94.4 (`accurate`) and
+  92.6–93.4 (`balanced`) with a large lead over Mistral on plain text (~90–92
+  vs. ~83) and degraded scans. List pricing: $4 / 1,000 pages (`balanced`) or
+  $10 / 1,000 (`accurate`); 25% cheaper with data-sharing enabled ($3 / $7.50).
+  `balanced` cross-checks against the PDF text layer; supports Markdown,
+  cropped images, and block bounding boxes.
+- **LandingAI (`ADE` / `DPT-3`)** — strongest for diagram- and chart-heavy
+  books. Classifies figures (`CHART`, `FLOWCHART`, `DIAGRAM`, `ILLUSTRATION`,
+  `PHOTOGRAPH`), transcribes text inside diagrams, converts charts to HTML
+  tables, and returns resolution-independent normalized `[0, 1]` bounding boxes
+  mapped to Markdown character offsets. ~$5.50 / 1,000 pages (`DPT-3 Verity`,
+  Standard) to ~$15 / 1,000 (`DPT-3 Pro`, Standard).
+- **Reducto (`r-1 Parse`)** — strong on dense tables, forms, and typed block
+  metadata (`Title`, `Table`, `Figure`, etc.) with normalized bounding boxes,
+  per-block confidence, and cropped figure `image_url` assets
+  (`return_images=["figure"]`). ~90.2–90.8 on OmniParseBench (95.8 layout).
+  $10 / 1,000 pages (`r-1 Parse`) or $1 / 1,000 (`r-1 mini Parse`), 20% off
+  batch.
+- **LlamaParse** — `Agentic Plus` scores ~90.4 on OmniParseBench at $37.50 /
+  1,000 pages pay-as-you-go ($15 `Agentic`, $4.50 `Cost-effective`); mainly
+  useful if already on LlamaCloud.
+
+#### Frontier multimodal LLMs
+
+- **Gemini (`Gemini 3.8 Flash`, `Gemini 4`)** — highest ceiling on messy pages,
+  handwriting, and visual chart interpretation (~92.2–92.9 for 3.8 Flash;
+  ~95.3–95.5 for Gemini 4 with retry on OmniParseBench), but ~$37–$50+ / 1,000
+  pages, slower on 300-page books, and no native cropped figure extraction
+  without a separate layout pass. Best reserved as a selective fallback for the
+  hardest pages.
+
+#### Local / open-weight models (free per page, private)
+
+- **PaddleOCR-VL-1.8 (0.9B, Apache-2.0)** — #1 on OmniDocBench v1.6 (97.43),
+  ~2–3 GB VRAM, fast, 100+ languages, strong on tables/math; weaker on degraded
+  old English scans than English-scan specialists.
+- **MinerU 2.5-Pro (1.2B)** — 95.75 on OmniDocBench v1.6; ships as a full
+  PDF-to-Markdown CLI/pipeline that automatically extracts cropped figure
+  images and layout JSON (review license terms before commercial use).
+- **Chandra OCR 2 (4.5B–5.3B)** — top open-weight model on OmniParseBench
+  (90.0–90.1, above Mistral OCR 4.1) and strong on old English scans, forms,
+  and handwriting (85.8 on olmOCR-Bench). Weights use a modified OpenRAIL-M
+  license (free for personal/research use and orgs under $2M revenue/funding).
+- **LightOnOCR-3 (0.8B–4B, Apache-2.0)** and **OXR-1.0 (1.3B–1.5B)** — strong
+  on hard English scans and math (86.3 and 87.8 self-reported on olmOCR-Bench;
+  OXR-1.0 also 97.03 on OmniDocBench v1.6, custom paid threshold above $2M).
+- **Docling (MIT)** — CPU-friendly local pipeline with CLI, bounding boxes, and
+  broad format support (PDF, DOCX, PPTX); lower accuracy on rough scans than
+  VLM parsers above.
+
+#### Evaluation caveat & shortlist
+
+OmniDocBench (OpenDataLab), OmniParseBench (Datalab), and olmOCR-Bench (Ai2)
+are each run by a lab shipping a competing model, and rankings shift sharply by
+document distribution. Before building a `--backend` switch, run 10–20 hard
+real PDFs (dense charts + mixed-resolution scans) side by side through:
+
+1. **Datalab `Convert` (`balanced` / `accurate`)** as the best single API
+   replacement for Mistral.
+2. **LandingAI `DPT-3`** (or **Reducto `r-1 Parse`**) if chart/diagram
+   transcription and grounding are the main bottleneck.
+3. **MinerU 2.5-Pro** or **Chandra OCR 2** if moving to local GPU inference.
+
 ## Milestone: Output quality
 
 ### Cache/skip unchanged files
