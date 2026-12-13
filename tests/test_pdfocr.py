@@ -52,10 +52,12 @@ def script_version():
 
 
 def env_without_api_key(tmp_path):
-    """A clean environment with no ~/.env and no MISTRAL_API_KEY,
-    so tests don't depend on (or clobber) the developer's real key."""
+    """A clean environment with no ~/.env and no API keys or backend override,
+    so tests don't depend on (or clobber) the developer's real config."""
     env = os.environ.copy()
     env.pop("MISTRAL_API_KEY", None)
+    env.pop("DATALAB_API_KEY", None)
+    env.pop("PDFOCR_BACKEND", None)
     env["HOME"] = str(tmp_path)
     return env
 
@@ -1216,6 +1218,607 @@ Path({str(marker)!r}).write_text("should not run")
     assert result.returncode == EX_OK, result.stderr
     assert not marker.exists()
     assert not (tmp_path / "prose-ocr.images").exists()
+
+
+# --- Backends, --model, and --describe tests ---
+
+
+def test_backend_flag_conflicts_and_validation(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    env = env_without_api_key(tmp_path)
+
+    res = run([str(pdf), "-f", "-b", "mistral"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "--backend" in res.stderr
+
+    res = run([str(pdf), "-f", "--model", "mistral-ocr-4-0"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "--model" in res.stderr
+
+    res = run([str(pdf), "-f", "--describe"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "--describe" in res.stderr
+
+    res = run([str(pdf), "-b", "digital", "--model", "foo"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "digital" in res.stderr
+
+    res = run([str(pdf), "-b", "digital", "--describe"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "--describe" in res.stderr
+
+    res = run([str(pdf), "-b", "chandra", "--model", "nonexistent"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "Invalid --model" in res.stderr
+
+    res = run([str(pdf), "-b", "chandra", "--model", "lite", "-o", "--images"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "lite" in res.stderr
+
+    res = run([str(pdf), "-b", "chandra", "--model", "lite", "--describe"], env=env)
+    assert res.returncode == EX_USAGE
+    assert "lite" in res.stderr
+
+
+def test_invalid_env_backend_exits_config(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    env = env_without_api_key(tmp_path)
+    env["PDFOCR_BACKEND"] = "bogus"
+    res = run([str(pdf)], env=env)
+    assert res.returncode == EX_CONFIG
+    assert "PDFOCR_BACKEND" in res.stderr
+
+
+def test_fast_ignores_pdfocr_backend_env(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    make_minimal_pdf(pdf)
+    env = env_without_api_key(tmp_path)
+    env["PDFOCR_BACKEND"] = "chandra"
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    res = run([str(pdf), "-f"], env=env)
+    assert res.returncode == EX_OK, res.stderr
+    assert "Hello World" in res.stdout
+
+
+def test_chandra_missing_api_key_exits_config(tmp_path, no_real_dotenv):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    res = run([str(pdf), "-b", "chandra"], env=env_without_api_key(tmp_path))
+    assert res.returncode == EX_CONFIG
+    assert "DATALAB_API_KEY" in res.stderr
+
+
+def test_mistral_model_override_sent_in_payload(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    ocr_response = {"model": "mistral-ocr-4-0", "pages": [{"index": 0, "markdown": "Hi"}]}
+
+    server, base_url, state = make_stub_mistral_server(ocr_response)
+    try:
+        res = run(
+            [str(pdf), "--model", "mistral-ocr-4-0"],
+            env=env_with_stub_api(tmp_path, base_url),
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    assert state["ocr_requests"][0]["model"] == "mistral-ocr-4-0"
+    assert "bbox_annotation_format" not in state["ocr_requests"][0]
+    assert res.stdout.strip() == "Hi"
+
+
+def test_mistral_describe_without_images_inlines_verbal_description(tmp_path):
+    pdf = tmp_path / "chart.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    ann_json = json.dumps({
+        "image_type": "chart",
+        "short_description": "Quarterly revenue bar chart",
+        "summary": "Revenue rose from $1.0M in Q1 to $2.4M in Q4.",
+    })
+    ocr_response = {
+        "model": "mistral-ocr-latest",
+        "pages": [
+            {
+                "index": 0,
+                "markdown": "# Summary\n\n![img-0.jpeg](img-0.jpeg)\n\nEnd.",
+                "images": [
+                    {
+                        "id": "img-0.jpeg",
+                        "image_base64": None,
+                        "image_annotation": ann_json,
+                    }
+                ],
+            }
+        ],
+    }
+
+    server, base_url, state = make_stub_mistral_server(ocr_response)
+    try:
+        res = run([str(pdf), "--describe"], env=env_with_stub_api(tmp_path, base_url))
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    req = state["ocr_requests"][0]
+    assert req["include_image_base64"] is False
+    assert req["bbox_annotation_format"]["type"] == "json_schema"
+    assert req["bbox_annotation_format"]["json_schema"]["strict"] is True
+    assert "![Quarterly revenue bar chart](img-0.jpeg)" in res.stdout
+    assert (
+        "> **[Image (chart)]:** Revenue rose from $1.0M in Q1 to $2.4M in Q4."
+        in res.stdout
+    )
+    assert not (tmp_path / "chart-ocr.images").exists()
+
+
+def test_mistral_describe_with_images_writes_manifest_and_inline_md(tmp_path):
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    ann_obj = {
+        "image_type": "diagram",
+        "short_description": "Client-server request flow",
+        "summary": "Client sends HTTPS POST to API gateway, which forwards to OCR worker.",
+    }
+    ocr_response = {
+        "model": "mistral-ocr-latest",
+        "pages": [
+            {
+                "index": 0,
+                "markdown": "![img-0.jpeg](img-0.jpeg)\n\n![Existing caption](img-1.png)",
+                "dimensions": {"width": 1000, "height": 1000, "dpi": 150},
+                "images": [
+                    {
+                        "id": "img-0.jpeg",
+                        "top_left_x": 100,
+                        "top_left_y": 100,
+                        "bottom_right_x": 900,
+                        "bottom_right_y": 500,
+                        "image_base64": base64.b64encode(b"jpeg-0").decode("ascii"),
+                        "image_annotation": json.dumps(ann_obj),
+                    },
+                    {
+                        "id": "img-1.png",
+                        "image_base64": base64.b64encode(b"png-1").decode("ascii"),
+                        "image_annotation": "Plain string description from fallback.",
+                    },
+                ],
+            }
+        ],
+    }
+
+    server, base_url, state = make_stub_mistral_server(ocr_response)
+    try:
+        res = run(
+            [str(pdf), "-o", "--images", "--describe"],
+            env=env_with_stub_api(tmp_path, base_url),
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    assert state["ocr_requests"][0]["include_image_base64"] is True
+    assert "bbox_annotation_format" in state["ocr_requests"][0]
+
+    md = (tmp_path / "report-ocr.md").read_text(encoding="utf-8")
+    assert "![Client-server request flow](report-ocr.images/img-0.jpeg)" in md
+    assert (
+        "> **[Image (diagram)]:** Client sends HTTPS POST to API gateway, "
+        "which forwards to OCR worker."
+        in md
+    )
+    assert "![Existing caption](report-ocr.images/img-1.png)" in md
+    assert "> **[Image]:** Plain string description from fallback." in md
+
+    manifest = json.loads(
+        (tmp_path / "report-ocr.images" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["backend"] == "mistral"
+    assert manifest["images"][0]["annotation"] == ann_obj
+    assert manifest["images"][1]["annotation"] == "Plain string description from fallback."
+
+
+def _parse_multipart_fields(content_type, raw_body):
+    match = re.search(r'boundary=([^;\s]+)', content_type or "")
+    assert match, f"missing multipart boundary in {content_type!r}"
+    boundary = match.group(1).strip('"').encode("ascii")
+    fields = {}
+    for part in raw_body.split(b"--" + boundary):
+        if not part or part in (b"--\r\n", b"--", b"\r\n"):
+            continue
+        if b"\r\n\r\n" not in part:
+            continue
+        header_blob, value = part.split(b"\r\n\r\n", 1)
+        if value.endswith(b"\r\n"):
+            value = value[:-2]
+        header_text = header_blob.decode("utf-8", errors="replace")
+        name_m = re.search(r'name="([^"]+)"', header_text)
+        if not name_m:
+            continue
+        name = name_m.group(1)
+        if 'filename="' in header_text:
+            fields[name] = value
+        else:
+            fields[name] = value.decode("utf-8", errors="replace")
+    return fields
+
+
+def make_stub_datalab_server(poll_responses, submit_response=None, signed_result=None, submit_status=200):
+    state = {
+        "submits": [],
+        "polls": [],
+        "result_downloads": [],
+    }
+    poll_idx = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            fields = _parse_multipart_fields(self.headers.get("Content-Type"), raw_body)
+            state["submits"].append({
+                "path": self.path,
+                "api_key": self.headers.get("X-API-Key"),
+                "fields": fields,
+            })
+            if self.path == "/api/v1/convert":
+                if submit_response is not None:
+                    self._send_json(submit_status, submit_response)
+                else:
+                    self._send_json(
+                        submit_status,
+                        {
+                            "success": True,
+                            "request_id": "req-1",
+                            "request_check_url": f"http://127.0.0.1:{self.server.server_port}/api/v1/convert/req-1",
+                        },
+                    )
+            else:
+                self._send_json(404, {"detail": f"unexpected POST {self.path}"})
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/convert/"):
+                state["polls"].append({
+                    "path": self.path,
+                    "api_key": self.headers.get("X-API-Key"),
+                })
+                idx = min(poll_idx["n"], len(poll_responses) - 1)
+                poll_idx["n"] += 1
+                resp = poll_responses[idx]
+                if callable(resp):
+                    resp = resp(self.server.server_port)
+                self._send_json(200, resp)
+            elif self.path == "/signed/result.json":
+                state["result_downloads"].append({
+                    "path": self.path,
+                    "api_key": self.headers.get("X-API-Key"),
+                })
+                self._send_json(200, signed_result or {})
+            else:
+                self._send_json(404, {"detail": f"unexpected GET {self.path}"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}", state
+
+
+def env_with_datalab(tmp_path, base_url):
+    env = env_without_api_key(tmp_path)
+    env["DATALAB_API_KEY"] = "dl-test-key"
+    env["DATALAB_API_BASE"] = base_url
+    env["DATALAB_POLL_INTERVAL"] = "0.01"
+    env["DATALAB_POLL_TIMEOUT"] = "5"
+    return env
+
+
+def test_chandra_backend_polls_and_outputs_markdown(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    server, base_url, state = make_stub_datalab_server(
+        poll_responses=[
+            {"status": "processing", "progress_percent": 40},
+            {"status": "complete", "success": True, "markdown": "# Scanned Doc\n\nBody."},
+        ]
+    )
+    try:
+        res = run([str(pdf), "-b", "chandra"], env=env_with_datalab(tmp_path, base_url))
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    assert res.stdout.strip() == "# Scanned Doc\n\nBody."
+    assert len(state["submits"]) == 1
+    submit = state["submits"][0]
+    assert submit["api_key"] == "dl-test-key"
+    assert submit["fields"]["mode"] == "accurate"
+    assert submit["fields"]["output_format"] == "markdown"
+    assert submit["fields"]["disable_image_extraction"] == "true"
+    assert submit["fields"]["disable_image_captions"] == "true"
+    assert len(state["polls"]) == 2
+
+
+def test_chandra_images_describe_model_and_crush(tmp_path):
+    pdf = tmp_path / "hard.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    bin_dir = tmp_path / "bin"
+    make_fake_imgcrush(
+        bin_dir,
+        """
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+for p in args[args.index("--") + 1:]:
+    path = Path(p)
+    path.write_bytes(b"crushed:" + path.read_bytes())
+""",
+    )
+
+    server, base_url, state = make_stub_datalab_server(
+        poll_responses=[
+            {
+                "status": "complete",
+                "success": True,
+                "markdown": "# Figures\n\n![](_page_1_Figure_0.jpeg)\n",
+                "images": {
+                    "_page_1_Figure_0.jpeg": base64.b64encode(b"raw-fig").decode("ascii"),
+                },
+            }
+        ]
+    )
+    try:
+        env = env_with_datalab(tmp_path, base_url)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        res = run(
+            [str(pdf), "-b", "chandra", "--model", "balanced", "-o", "--images", "--describe", "--crush"],
+            env=env,
+        )
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    submit = state["submits"][0]
+    assert submit["fields"]["mode"] == "balanced"
+    assert submit["fields"]["disable_image_extraction"] == "false"
+    assert submit["fields"]["disable_image_captions"] == "false"
+
+    md = (tmp_path / "hard-ocr.md").read_text(encoding="utf-8")
+    assert "![](hard-ocr.images/_page_1_Figure_0.jpeg)" in md
+    assert (tmp_path / "hard-ocr.images" / "_page_1_Figure_0.jpeg").read_bytes() == b"crushed:raw-fig"
+    manifest = json.loads(
+        (tmp_path / "hard-ocr.images" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["backend"] == "chandra"
+    assert manifest["model"] == "balanced"
+    assert manifest["images"][0]["page"] == 1
+
+
+def test_chandra_downloads_signed_result_url_without_api_key(tmp_path):
+    pdf = tmp_path / "big.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    server, base_url, state = make_stub_datalab_server(
+        poll_responses=[
+            lambda port: {
+                "status": "complete",
+                "success": True,
+                "markdown": None,
+                "result_url": f"http://127.0.0.1:{port}/signed/result.json",
+            }
+        ],
+        signed_result={"markdown": "# From signed URL"},
+    )
+    try:
+        env = env_with_datalab(tmp_path, base_url)
+        env["PDFOCR_BACKEND"] = "chandra"
+        res = run([str(pdf)], env=env)
+    finally:
+        server.shutdown()
+
+    assert res.returncode == EX_OK, res.stderr
+    assert res.stdout.strip() == "# From signed URL"
+    assert len(state["result_downloads"]) == 1
+    assert state["result_downloads"][0]["api_key"] is None
+
+
+def test_chandra_failure_and_timeout(tmp_path):
+    pdf = tmp_path / "bad.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    server, base_url, _ = make_stub_datalab_server(
+        poll_responses=[{"status": "failed", "success": False, "error": "Corrupt PDF stream"}]
+    )
+    try:
+        res = run([str(pdf), "-b", "chandra"], env=env_with_datalab(tmp_path, base_url))
+    finally:
+        server.shutdown()
+    assert res.returncode == EX_UNAVAILABLE
+    assert "Corrupt PDF stream" in res.stderr
+
+    server2, base_url2, _ = make_stub_datalab_server(
+        poll_responses=[{"status": "processing", "progress_percent": 10}]
+    )
+    try:
+        env = env_with_datalab(tmp_path, base_url2)
+        env["DATALAB_POLL_TIMEOUT"] = "0.05"
+        res2 = run([str(pdf), "-b", "chandra"], env=env)
+    finally:
+        server2.shutdown()
+    assert res2.returncode == EX_UNAVAILABLE
+    assert "timed out" in res2.stderr
+
+    server3, base_url3, _ = make_stub_datalab_server(
+        poll_responses=[],
+        submit_response={"detail": "Invalid API key"},
+        submit_status=401,
+    )
+    try:
+        res3 = run([str(pdf), "-b", "chandra"], env=env_with_datalab(tmp_path, base_url3))
+    finally:
+        server3.shutdown()
+    assert res3.returncode == EX_UNAVAILABLE
+    assert "Invalid API key" in res3.stderr
+
+
+def make_born_digital_pdf(path, include_raster=True, include_vector=False):
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 72), "Quarterly Report", fontsize=20)
+    page.insert_text((72, 110), "Born-digital prose paragraph.", fontsize=12)
+
+    if include_raster:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 80), False)
+        pix.set_rect(pix.irect, (200, 40, 40))
+        page.insert_image(pymupdf.Rect(72, 140, 272, 340), stream=pix.tobytes("png"))
+
+    if include_vector:
+        shape = page.new_shape()
+        shape.draw_rect(pymupdf.Rect(72, 400, 200, 460))
+        shape.draw_rect(pymupdf.Rect(300, 400, 428, 460))
+        shape.draw_line((200, 430), (300, 430))
+        shape.finish(color=(0, 0, 0), fill=(0.9, 0.95, 1.0), width=1.5)
+        shape.commit()
+        page.insert_text((100, 435), "Client", fontsize=12)
+        page.insert_text((330, 435), "Server", fontsize=12)
+
+    page.insert_text((72, 520), "Closing remarks.", fontsize=12)
+    doc.save(str(path))
+    doc.close()
+
+
+def test_digital_backend_prose_only_derives_plain_md_and_skips_empty_sidecar(tmp_path):
+    pytest.importorskip("pymupdf")
+    pdf = tmp_path / "memo.pdf"
+    make_born_digital_pdf(pdf, include_raster=False, include_vector=False)
+
+    res = run([str(pdf), "-b", "digital", "-o", "--images"], env=env_without_api_key(tmp_path))
+    assert res.returncode == EX_OK, res.stderr
+    out_md = tmp_path / "memo.md"
+    assert out_md.is_file()
+    assert not (tmp_path / "memo-ocr.md").exists()
+    assert not (tmp_path / "memo.images").exists()
+    text = out_md.read_text(encoding="utf-8")
+    assert "Quarterly Report" in text
+    assert "Born-digital prose paragraph." in text
+
+
+def test_digital_backend_extracts_raster_and_vector_images_with_manifest_and_crush(tmp_path):
+    pytest.importorskip("pymupdf")
+    pdf = tmp_path / "slides.pdf"
+    make_born_digital_pdf(pdf, include_raster=True, include_vector=True)
+
+    bin_dir = tmp_path / "bin"
+    crushed_log = tmp_path / "crushed.json"
+    make_fake_imgcrush(
+        bin_dir,
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+paths = args[args.index("--") + 1:]
+Path({str(crushed_log)!r}).write_text(json.dumps([Path(p).name for p in paths]), encoding="utf-8")
+""",
+    )
+
+    env = env_without_api_key(tmp_path)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    res = run([str(pdf), "-b", "digital", "-o", "--images", "--crush"], env=env)
+    assert res.returncode == EX_OK, res.stderr
+
+    out_md = tmp_path / "slides.md"
+    sidecar = tmp_path / "slides.images"
+    assert out_md.is_file()
+    assert sidecar.is_dir()
+
+    md = out_md.read_text(encoding="utf-8")
+    manifest = json.loads((sidecar / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["source"] == "slides.pdf"
+    assert manifest["markdown"] == "slides.md"
+    assert manifest["backend"] == "digital"
+    assert manifest["model"].startswith("pymupdf-")
+    assert len(manifest["images"]) >= 2
+
+    crushed_names = json.loads(crushed_log.read_text(encoding="utf-8"))
+    assert crushed_names == [img["file"] for img in manifest["images"]]
+
+    for entry in manifest["images"]:
+        assert (sidecar / entry["file"]).is_file()
+        assert (sidecar / entry["file"]).stat().st_size > 0
+        assert f"(slides.images/{entry['file']})" in md
+        assert entry["page"] == 0
+        assert entry["bbox"] is not None
+        assert entry["bbox_normalized"] is not None
+        assert entry["page_dimensions"] == {"width": 595.0, "height": 842.0, "dpi": 72}
+
+
+def test_digital_backend_stdin_writes_stdin_md(tmp_path):
+    pytest.importorskip("pymupdf")
+    pdf = tmp_path / "src.pdf"
+    make_born_digital_pdf(pdf, include_raster=False, include_vector=False)
+
+    res = run(
+        ["-", "-b", "digital", "-o"],
+        env=env_without_api_key(tmp_path),
+        input=pdf.read_bytes(),
+        cwd=tmp_path,
+    )
+    assert res.returncode == EX_OK, res.stderr
+    assert (tmp_path / "stdin.md").is_file()
+    assert "Quarterly Report" in (tmp_path / "stdin.md").read_text(encoding="utf-8")
+
+
+def test_digital_backend_handles_spaces_in_tmpdir_and_output_path(tmp_path):
+    pytest.importorskip("pymupdf")
+    pdf = tmp_path / "My Report.pdf"
+    make_born_digital_pdf(pdf, include_raster=True, include_vector=False)
+    spaced_tmp = tmp_path / "tmp with spaces"
+    spaced_tmp.mkdir()
+    out_md = tmp_path / "My Output.md"
+
+    env = env_without_api_key(tmp_path)
+    env["TMPDIR"] = str(spaced_tmp)
+    res = run([str(pdf), "-b", "digital", "-o", str(out_md), "--images"], env=env)
+    assert res.returncode == EX_OK, res.stderr
+    md = out_md.read_text(encoding="utf-8")
+    assert "(My%20Output.images/img-0.png)" in md
+    assert "None)" not in md
+    assert (tmp_path / "My Output.images" / "img-0.png").is_file()
+
+
+def test_digital_backend_missing_pymupdf_exits_unavailable(tmp_path, monkeypatch):
+    mod = load_pdfocr_module()
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    real_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pymupdf":
+            raise ImportError("No module named 'pymupdf'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    with pytest.raises(mod.OcrError) as exc_info:
+        mod.process_digital(str(pdf))
+    assert exc_info.value.code == EX_UNAVAILABLE
+    assert "pip install pymupdf" in str(exc_info.value)
 
 
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")

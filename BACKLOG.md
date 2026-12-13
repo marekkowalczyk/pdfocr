@@ -15,24 +15,44 @@ point there, writes `manifest.json` with per-image pixel/normalized bounding
 boxes and page dimensions, requires `-o`, and replaces existing sidecar
 directories cleanly on re-run.
 
+Pluggable backends (`-b`/`--backend`: `mistral`, `chandra`, `digital`),
+`--model` override, and `--describe` verbal image descriptions shipped in
+v1.5.0 (2026-12-13): adds Datalab Convert/Chandra (`--backend chandra`), fast
+local born-digital Markdown + raster/vector image extraction via optional
+PyMuPDF (`--backend digital`), `PDFOCR_BACKEND` env default, `--model`
+override for Mistral model IDs and Datalab modes, and `--describe` for inline
+LLM-readable image descriptions (Mistral `bbox_annotation_format` and Datalab
+captions).
+
 Remaining ideas below are unscoped — not yet committed to, just captured for
 future consideration.
 
+## Milestone: Image enrichment (post-processor over `manifest.json`)
+
+### Standalone `manifest.json` enricher (descriptions, Mermaid, tables, SVG)
+
+Now that `mistral`, `chandra`, and `digital` all emit a uniform
+`<output>.images/` sidecar + `manifest.json`, build a composable post-processor
+(or opt-in stage) that works on **any** extracted images — including
+born-digital images from `--backend digital`:
+- Classifies each image (`photo`, `chart`, `diagram`, `logo`, `illustration`)
+  and skips tiny decorative logos.
+- Emits the most LLM-readable representation by type: Markdown data tables +
+  trend summaries for charts/plots, Mermaid (or SVG when scalable human visuals
+  are wanted) for simple diagrams/flowcharts, and detailed verbal descriptions
+  for photos/illustrations.
+- Optionally extracts true native PDF vector paths (`page.get_drawings()` /
+  cropped SVG) for born-digital vector figures without VLM redrawing.
+
 ## Milestone: OCR model
 
-### `--model` flag to override the hardcoded model
+### Opt-in support for OCR 4 block-level / document annotations
 
-`process_ocr` hardcodes `"model": "mistral-ocr-latest"`. Mistral publishes
-distinct pinned model IDs per OCR version (e.g. `mistral-ocr-4-0+2` for
-OCR 4) alongside the rolling `latest` alias. A `--model` flag would let
-callers pin a specific version instead of always riding `latest`.
-
-### Opt-in support for OCR 4 annotations / bounding boxes
-
-OCR 4 adds paragraph-level bounding box extraction and structured
-annotations (at a higher $5/1000-page tier, vs. $4/1000 standard). Not
-needed today, but could be added as an opt-in flag (similar to `--images`)
-if a future use case wants structured output instead of plain markdown.
+OCR 4 also supports `include_blocks` (paragraph-level bounding boxes with
+structural labels) and `document_annotation_format` (whole-document structured
+JSON extraction). `--describe` covers per-image `bbox_annotation_format`; whole-
+document or block-level structured output can be added if a downstream use case
+needs it.
 
 ### Pluggable `--backend` / alternative OCR models (research snapshot: 2026-12-13)
 

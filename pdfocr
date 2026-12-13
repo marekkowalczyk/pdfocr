@@ -14,6 +14,7 @@ import argparse
 import base64
 import binascii
 import glob as globmod
+import importlib.util
 import json
 import logging
 import re
@@ -21,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 import requests
@@ -28,7 +30,55 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
+
+BACKENDS = ("mistral", "chandra", "digital")
+DEFAULT_MISTRAL_MODEL = "mistral-ocr-latest"
+DATALAB_MODES = ("accurate", "balanced", "fast", "lite")
+DEFAULT_DATALAB_MODE = "accurate"
+DEFAULT_DATALAB_POLL_INTERVAL = 1.0
+DEFAULT_DATALAB_POLL_TIMEOUT = 600.0
+
+MISTRAL_BBOX_ANNOTATION_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "image_description",
+        "strict": True,
+        "schema": {
+            "title": "ImageDescription",
+            "type": "object",
+            "properties": {
+                "image_type": {
+                    "title": "Image Type",
+                    "description": (
+                        "Category of the image (e.g., chart, diagram, table, "
+                        "photo, illustration, logo, map)."
+                    ),
+                    "type": "string",
+                },
+                "short_description": {
+                    "title": "Short Description",
+                    "description": (
+                        "A concise one-sentence caption describing the image, "
+                        "suitable for Markdown alt text."
+                    ),
+                    "type": "string",
+                },
+                "summary": {
+                    "title": "Summary",
+                    "description": (
+                        "A detailed verbal description of the image for a text-only "
+                        "reader, including visible labels, data values, trends, or "
+                        "diagram relationships."
+                    ),
+                    "type": "string",
+                },
+            },
+            "required": ["image_type", "short_description", "summary"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 MAX_ERROR_DETAIL_LEN = 300
 
@@ -73,6 +123,11 @@ def signal_handler(sig, frame):
 
 def _api_url(path):
     base = (os.getenv("MISTRAL_API_BASE") or "https://api.mistral.ai").rstrip("/")
+    return f"{base}{path}"
+
+
+def _datalab_api_url(path):
+    base = (os.getenv("DATALAB_API_BASE") or "https://www.datalab.to").rstrip("/")
     return f"{base}{path}"
 
 
@@ -233,26 +288,33 @@ def delete_file(file_id, session):
         logger.warning(f"Could not delete remote file {file_id}: {format_request_error(e)}")
 
 
-def process_ocr(signed_url, session, include_images=False):
+def process_ocr(signed_url, session, include_images=False, model=None, describe=False):
     url = _api_url("/v1/ocr")
     payload = {
-        "model": "mistral-ocr-latest",
+        "model": model or DEFAULT_MISTRAL_MODEL,
         "document": {
             "type": "document_url",
             "document_url": signed_url
         },
         "include_image_base64": include_images
     }
+    if describe:
+        payload["bbox_annotation_format"] = MISTRAL_BBOX_ANNOTATION_FORMAT
     headers = {**HEADERS, "Content-Type": "application/json"}
     response = session.post(url, headers=headers, json=payload)
     response.raise_for_status()
     return response.json()
 
 
-def derive_output_filename(input_file, fast=False):
-    # Fast path is not OCR, so it drops the '-ocr' marker and uses .txt,
-    # matching what `pdftotext input.pdf` produces natively.
-    tail = ".txt" if fast else "-ocr.md"
+def derive_output_filename(input_file, fast=False, backend="mistral"):
+    # Non-OCR paths drop the '-ocr' marker: -f produces plain .txt (matching
+    # `pdftotext`), and --backend digital produces .md from the born-digital layer.
+    if fast:
+        tail = ".txt"
+    elif backend == "digital":
+        tail = ".md"
+    else:
+        tail = "-ocr.md"
     if input_file == "-":
         return f"stdin{tail}"
     base, ext = os.path.splitext(input_file)
@@ -291,32 +353,98 @@ def _is_number(val):
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
+def _parse_image_annotation(raw_ann):
+    if raw_ann is None:
+        return None
+    if isinstance(raw_ann, dict):
+        return raw_ann
+    if isinstance(raw_ann, str):
+        stripped = raw_ann.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return stripped
+        return parsed if isinstance(parsed, dict) else stripped
+    return str(raw_ann)
+
+
+def _sanitize_alt_text(text):
+    collapsed = " ".join(str(text).split())
+    return collapsed.replace("[", r"\[").replace("]", r"\]")
+
+
+def _format_inline_description(annotation):
+    if annotation is None:
+        return None, None
+    if isinstance(annotation, dict):
+        img_type = " ".join(str(annotation.get("image_type") or "").split())
+        short = " ".join(str(annotation.get("short_description") or "").split())
+        summary = " ".join(str(annotation.get("summary") or "").split())
+        body = summary or short
+        if not body:
+            parts = [
+                f"{k}: {' '.join(str(v).split())}"
+                for k, v in annotation.items()
+                if v is not None and str(v).strip()
+            ]
+            body = "; ".join(parts)
+        label = f"Image ({img_type})" if img_type else "Image"
+        alt = _sanitize_alt_text(short) if short else None
+        quote = f"> **[{label}]:** {body}" if body else None
+        return alt, quote
+    if isinstance(annotation, str):
+        body = " ".join(annotation.split())
+        if body:
+            return None, f"> **[Image]:** {body}"
+    return None, None
+
+
 def _rewrite_markdown_image_links(markdown, rewrites):
+    normalized = []
+    for item in rewrites:
+        if len(item) == 2:
+            raw_id, rel_link = item
+            normalized.append((raw_id, rel_link, None, None))
+        else:
+            normalized.append(item)
+
     id_counts = {}
-    for raw_id, _ in rewrites:
+    for raw_id, _, _, _ in normalized:
         id_counts[raw_id] = id_counts.get(raw_id, 0) + 1
-    for raw_id, rel_link in rewrites:
+
+    for raw_id, rel_link, alt_override, desc_block in normalized:
         pattern = re.compile(
-            r'(!\[[^\]]*\]\()' + re.escape(raw_id) + r'((?:\s+"[^"]*")?\))'
+            r'!\[([^\]]*)\]\(' + re.escape(raw_id) + r'((?:\s+"[^"]*")?)\)'
         )
         count = 1 if id_counts[raw_id] > 1 else 0
-        markdown = pattern.sub(
-            lambda m, target=rel_link: f"{m.group(1)}{target}{m.group(2)}",
-            markdown,
-            count=count,
-        )
+
+        def _replace(m, _raw_id=raw_id, _target=rel_link, _alt=alt_override, _desc=desc_block):
+            orig_alt = m.group(1)
+            target = _target if _target is not None else _raw_id
+            alt = orig_alt
+            if _alt and (not orig_alt.strip() or orig_alt.strip() in (_raw_id, os.path.basename(_raw_id))):
+                alt = _alt
+            link = f"![{alt}]({target}{m.group(2)})"
+            if _desc:
+                return f"{link}\n\n{_desc}"
+            return link
+
+        markdown = pattern.sub(_replace, markdown, count=count)
     return markdown
 
 
 def assemble_ocr_output(ocr_response, include_images=False, sidecar_dir=None,
-                        source_name=None, markdown_name=None):
+                        source_name=None, markdown_name=None, describe=False,
+                        backend="mistral"):
     pages = ocr_response.get("pages", [])
     if not pages:
         logging.error("No pages returned from OCR.")
         return "", [], None
 
     logger.debug(f"OCR complete: {len(pages)} page(s) processed.")
-    if not include_images:
+    if not include_images and not describe:
         return "\n".join(page.get("markdown", "") for page in pages), [], None
 
     sidecar_dirname = os.path.basename(sidecar_dir) if sidecar_dir else None
@@ -336,66 +464,76 @@ def assemble_ocr_output(ocr_response, include_images=False, sidecar_dir=None,
         for img in page.get("images") or []:
             raw_id = img.get("id") or f"img-{sequence}"
             raw_b64 = img.get("image_base64")
+            parsed_ann = _parse_image_annotation(img.get("image_annotation"))
+            alt_override, desc_block = (
+                _format_inline_description(parsed_ann) if describe else (None, None)
+            )
             saved_filename = None
+            rel_link = None
 
-            if raw_b64:
-                img_bytes = _decode_image_base64(raw_b64)
-                candidate = _sanitize_image_filename(raw_id, sequence)
-                if candidate in used_filenames:
-                    candidate = f"page{page_idx}_{candidate}"
-                if candidate in used_filenames:
-                    stem, ext = os.path.splitext(candidate)
-                    candidate = f"{stem}_{sequence}{ext}"
-                used_filenames.add(candidate)
-                saved_filename = candidate
-                image_files.append((saved_filename, img_bytes))
+            if include_images:
+                if raw_b64:
+                    img_bytes = _decode_image_base64(raw_b64)
+                    candidate = _sanitize_image_filename(raw_id, sequence)
+                    if candidate in used_filenames:
+                        candidate = f"page{page_idx}_{candidate}"
+                    if candidate in used_filenames:
+                        stem, ext = os.path.splitext(candidate)
+                        candidate = f"{stem}_{sequence}{ext}"
+                    used_filenames.add(candidate)
+                    saved_filename = candidate
+                    image_files.append((saved_filename, img_bytes))
 
-                if sidecar_dirname:
-                    encoded_dir = urllib.parse.quote(sidecar_dirname, safe="-._~")
-                    encoded_file = urllib.parse.quote(saved_filename, safe="-._~")
-                    page_rewrites.append((raw_id, f"{encoded_dir}/{encoded_file}"))
-            else:
-                logger.warning(
-                    f"Image '{raw_id}' on page {page_idx} had no image_base64 payload; skipping file write."
-                )
+                    if sidecar_dirname:
+                        encoded_dir = urllib.parse.quote(sidecar_dirname, safe="-._~")
+                        encoded_file = urllib.parse.quote(saved_filename, safe="-._~")
+                        rel_link = f"{encoded_dir}/{encoded_file}"
+                else:
+                    logger.warning(
+                        f"Image '{raw_id}' on page {page_idx} had no image_base64 payload; skipping file write."
+                    )
 
-            coords = {
-                k: img.get(k)
-                for k in ("top_left_x", "top_left_y", "bottom_right_x", "bottom_right_y")
-            }
-            bbox = coords if any(v is not None for v in coords.values()) else None
-
-            bbox_normalized = None
-            if (
-                bbox is not None
-                and all(_is_number(v) for v in bbox.values())
-                and page_dims is not None
-                and _is_number(page_dims.get("width"))
-                and _is_number(page_dims.get("height"))
-                and page_dims["width"] > 0
-                and page_dims["height"] > 0
-            ):
-                w = page_dims["width"]
-                h = page_dims["height"]
-                bbox_normalized = {
-                    "x0": round(bbox["top_left_x"] / w, 6),
-                    "y0": round(bbox["top_left_y"] / h, 6),
-                    "x1": round(bbox["bottom_right_x"] / w, 6),
-                    "y1": round(bbox["bottom_right_y"] / h, 6),
+                coords = {
+                    k: img.get(k)
+                    for k in ("top_left_x", "top_left_y", "bottom_right_x", "bottom_right_y")
                 }
+                bbox = coords if any(v is not None for v in coords.values()) else None
 
-            entry = {
-                "id": raw_id,
-                "file": saved_filename,
-                "page": page_idx,
-                "sequence": sequence,
-                "bbox": bbox,
-                "bbox_normalized": bbox_normalized,
-                "page_dimensions": page_dims,
-            }
-            if img.get("image_annotation") is not None:
-                entry["annotation"] = img["image_annotation"]
-            manifest_images.append(entry)
+                bbox_normalized = None
+                if (
+                    bbox is not None
+                    and all(_is_number(v) for v in bbox.values())
+                    and page_dims is not None
+                    and _is_number(page_dims.get("width"))
+                    and _is_number(page_dims.get("height"))
+                    and page_dims["width"] > 0
+                    and page_dims["height"] > 0
+                ):
+                    w = page_dims["width"]
+                    h = page_dims["height"]
+                    bbox_normalized = {
+                        "x0": round(bbox["top_left_x"] / w, 6),
+                        "y0": round(bbox["top_left_y"] / h, 6),
+                        "x1": round(bbox["bottom_right_x"] / w, 6),
+                        "y1": round(bbox["bottom_right_y"] / h, 6),
+                    }
+
+                entry = {
+                    "id": raw_id,
+                    "file": saved_filename,
+                    "page": page_idx,
+                    "sequence": sequence,
+                    "bbox": bbox,
+                    "bbox_normalized": bbox_normalized,
+                    "page_dimensions": page_dims,
+                }
+                if parsed_ann is not None:
+                    entry["annotation"] = parsed_ann
+                manifest_images.append(entry)
+
+            if rel_link is not None or alt_override is not None or desc_block is not None:
+                page_rewrites.append((raw_id, rel_link, alt_override, desc_block))
+
             sequence += 1
 
         if page_rewrites:
@@ -403,10 +541,11 @@ def assemble_ocr_output(ocr_response, include_images=False, sidecar_dir=None,
         assembled_pages.append(page_md)
 
     manifest = None
-    if manifest_images:
+    if include_images and manifest_images:
         manifest = {
             "source": source_name,
             "markdown": markdown_name,
+            "backend": backend,
             "model": ocr_response.get("model"),
             "images": manifest_images,
         }
@@ -498,7 +637,7 @@ def extract_text_layer(file_path):
 
 
 def process_pdf(file_path, include_images=False, sidecar_dir=None,
-                source_name=None, markdown_name=None):
+                source_name=None, markdown_name=None, model=None, describe=False):
     session = create_session()
     file_id = None
     try:
@@ -523,7 +662,13 @@ def process_pdf(file_path, include_images=False, sidecar_dir=None,
 
         logger.debug("Processing OCR...")
         try:
-            ocr_response = process_ocr(signed_url, session, include_images=include_images)
+            ocr_response = process_ocr(
+                signed_url,
+                session,
+                include_images=include_images,
+                model=model,
+                describe=describe,
+            )
         except requests.exceptions.RequestException as e:
             raise OcrError(f"Error processing OCR: {format_request_error(e)}", EX_UNAVAILABLE)
 
@@ -533,10 +678,396 @@ def process_pdf(file_path, include_images=False, sidecar_dir=None,
             sidecar_dir=sidecar_dir,
             source_name=source_name,
             markdown_name=markdown_name,
+            describe=describe,
+            backend="mistral",
         )
     finally:
         if file_id:
             delete_file(file_id, session)
+
+
+def _infer_page_from_filename(name):
+    match = re.search(r'(?:^|_)page[_-]?(\d+)(?:_|\.|$)', name or "", re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def assemble_chandra_output(result_data, include_images=False, sidecar_dir=None,
+                            source_name=None, markdown_name=None, mode=None):
+    markdown = result_data.get("markdown")
+    if markdown is None:
+        raise OcrError("Datalab conversion returned no markdown output.", EX_PROTOCOL)
+
+    if not include_images:
+        return markdown, [], None
+
+    raw_images = result_data.get("images") or {}
+    if not isinstance(raw_images, dict):
+        raise OcrError("Datalab conversion returned invalid images payload.", EX_PROTOCOL)
+
+    sidecar_dirname = os.path.basename(sidecar_dir) if sidecar_dir else None
+    image_files = []
+    manifest_images = []
+    rewrites = []
+    used_filenames = set()
+
+    for sequence, (raw_id, raw_b64) in enumerate(raw_images.items()):
+        saved_filename = None
+        if raw_b64:
+            img_bytes = _decode_image_base64(raw_b64)
+            candidate = _sanitize_image_filename(raw_id, sequence)
+            if candidate in used_filenames:
+                stem, ext = os.path.splitext(candidate)
+                candidate = f"{stem}_{sequence}{ext}"
+            used_filenames.add(candidate)
+            saved_filename = candidate
+            image_files.append((saved_filename, img_bytes))
+
+            if sidecar_dirname:
+                encoded_dir = urllib.parse.quote(sidecar_dirname, safe="-._~")
+                encoded_file = urllib.parse.quote(saved_filename, safe="-._~")
+                rewrites.append((raw_id, f"{encoded_dir}/{encoded_file}"))
+        else:
+            logger.warning(f"Image '{raw_id}' had no base64 payload; skipping file write.")
+
+        manifest_images.append({
+            "id": raw_id,
+            "file": saved_filename,
+            "page": _infer_page_from_filename(raw_id),
+            "sequence": sequence,
+            "bbox": None,
+            "bbox_normalized": None,
+            "page_dimensions": None,
+        })
+
+    if rewrites:
+        markdown = _rewrite_markdown_image_links(markdown, rewrites)
+
+    manifest = None
+    if manifest_images:
+        manifest = {
+            "source": source_name,
+            "markdown": markdown_name,
+            "backend": "chandra",
+            "model": mode or DEFAULT_DATALAB_MODE,
+            "images": manifest_images,
+        }
+
+    return markdown, image_files, manifest
+
+
+def process_chandra(file_path, api_key, include_images=False, sidecar_dir=None,
+                    source_name=None, markdown_name=None, mode=None, describe=False):
+    session = create_session()
+    headers = {"X-API-Key": api_key, "Accept": "application/json"}
+    effective_mode = mode or DEFAULT_DATALAB_MODE
+    poll_interval = float(os.getenv("DATALAB_POLL_INTERVAL") or DEFAULT_DATALAB_POLL_INTERVAL)
+    poll_timeout = float(os.getenv("DATALAB_POLL_TIMEOUT") or DEFAULT_DATALAB_POLL_TIMEOUT)
+
+    submit_url = _datalab_api_url("/api/v1/convert")
+    form_data = {
+        "output_format": "markdown",
+        "mode": effective_mode,
+        "disable_image_extraction": "false" if include_images else "true",
+        "disable_image_captions": "false" if describe else "true",
+    }
+
+    logger.debug(f"Submitting file to Datalab Convert (mode={effective_mode})...")
+    try:
+        with open(file_path, "rb") as f:
+            files = {"file": (os.path.basename(file_path), f, "application/pdf")}
+            resp = session.post(submit_url, headers=headers, data=form_data, files=files)
+            resp.raise_for_status()
+            submit_data = resp.json()
+    except requests.exceptions.RequestException as e:
+        raise OcrError(f"Error submitting to Datalab API: {format_request_error(e)}", EX_UNAVAILABLE)
+    except ValueError as e:
+        raise OcrError(f"Invalid JSON from Datalab submit endpoint: {e}", EX_PROTOCOL)
+
+    if submit_data.get("success") is False:
+        err = submit_data.get("error") or "conversion rejected"
+        raise OcrError(f"Datalab conversion failed: {err}", EX_UNAVAILABLE)
+
+    check_url = submit_data.get("request_check_url")
+    if not check_url:
+        req_id = submit_data.get("request_id")
+        if not req_id:
+            raise OcrError("Datalab API returned no request_id or request_check_url.", EX_PROTOCOL)
+        check_url = _datalab_api_url(f"/api/v1/convert/{req_id}")
+    elif check_url.startswith("/"):
+        check_url = _datalab_api_url(check_url)
+
+    deadline = time.monotonic() + poll_timeout
+    result_data = None
+    while True:
+        try:
+            poll_resp = session.get(check_url, headers=headers)
+            poll_resp.raise_for_status()
+            poll_data = poll_resp.json()
+        except requests.exceptions.RequestException as e:
+            raise OcrError(f"Error polling Datalab API: {format_request_error(e)}", EX_UNAVAILABLE)
+        except ValueError as e:
+            raise OcrError(f"Invalid JSON from Datalab status endpoint: {e}", EX_PROTOCOL)
+
+        status = str(poll_data.get("status") or "").lower()
+        if status == "complete":
+            if poll_data.get("success") is False:
+                err = poll_data.get("error") or "unknown error"
+                raise OcrError(f"Datalab conversion failed: {err}", EX_UNAVAILABLE)
+            result_url = poll_data.get("result_url")
+            if result_url and poll_data.get("markdown") is None:
+                logger.debug("Downloading completed result from signed result_url...")
+                try:
+                    # Signed download URLs must be fetched without X-API-Key.
+                    dl_resp = session.get(result_url)
+                    dl_resp.raise_for_status()
+                    result_data = dl_resp.json()
+                except requests.exceptions.RequestException as e:
+                    raise OcrError(
+                        f"Error downloading Datalab result: {format_request_error(e)}",
+                        EX_UNAVAILABLE,
+                    )
+                except ValueError as e:
+                    raise OcrError(f"Invalid JSON from Datalab result_url: {e}", EX_PROTOCOL)
+            else:
+                result_data = poll_data
+            break
+
+        if status in ("failed", "error") or poll_data.get("success") is False:
+            err = poll_data.get("error") or f"status={status or 'failed'}"
+            raise OcrError(f"Datalab conversion failed: {err}", EX_UNAVAILABLE)
+
+        if time.monotonic() >= deadline:
+            raise OcrError(
+                f"Datalab conversion timed out after {poll_timeout:.0f}s.",
+                EX_UNAVAILABLE,
+            )
+        logger.debug(
+            f"Datalab status: {status or 'processing'} "
+            f"({poll_data.get('progress_percent')}%)"
+        )
+        time.sleep(poll_interval)
+
+    return assemble_chandra_output(
+        result_data,
+        include_images=include_images,
+        sidecar_dir=sidecar_dir,
+        source_name=source_name,
+        markdown_name=markdown_name,
+        mode=effective_mode,
+    )
+
+
+def _match_page_box(page_boxes, char_pos):
+    best = None
+    for box in page_boxes or []:
+        pos = box.get("pos")
+        if (
+            isinstance(pos, (list, tuple))
+            and len(pos) == 2
+            and _is_number(pos[0])
+            and _is_number(pos[1])
+            and pos[0] <= char_pos < pos[1]
+        ):
+            if box.get("class") == "picture":
+                return box
+            if best is None:
+                best = box
+    return best
+
+
+def _extract_digital_chunks(doc, include_images, tmp_img_dir):
+    if hasattr(doc, "to_markdown"):
+        return doc.to_markdown(
+            write_images=include_images,
+            image_path=tmp_img_dir or "",
+            page_chunks=True,
+            use_ocr=False,
+        )
+    try:
+        import pymupdf4llm
+    except ImportError:
+        raise OcrError(
+            "PyMuPDF < 2.0 requires pymupdf4llm for Markdown conversion. "
+            "Upgrade pymupdf ('.venv/bin/pip install -U pymupdf') or install pymupdf4llm.",
+            EX_UNAVAILABLE,
+        )
+    return pymupdf4llm.to_markdown(
+        doc,
+        write_images=include_images,
+        image_path=tmp_img_dir or "",
+        page_chunks=True,
+    )
+
+
+def process_digital(file_path, include_images=False, sidecar_dir=None,
+                    source_name=None, markdown_name=None):
+    try:
+        import pymupdf
+    except ImportError:
+        raise OcrError(
+            "PyMuPDF (pymupdf) not found. Install it with '.venv/bin/pip install pymupdf' "
+            "(note: AGPL-3.0).",
+            EX_UNAVAILABLE,
+        )
+
+    sidecar_dirname = os.path.basename(sidecar_dir) if sidecar_dir else None
+    tmp_ctx = None
+    if include_images:
+        # PyMuPDF replaces spaces with underscores in image_path before writing
+        # files, which fails if TMPDIR itself contains spaces.
+        tmp_parent = (
+            "/tmp"
+            if (" " in tempfile.gettempdir() and os.path.isdir("/tmp"))
+            else None
+        )
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="pdfocr-digital-", dir=tmp_parent)
+    try:
+        tmp_img_dir = tmp_ctx.name if tmp_ctx is not None else None
+        real_tmp_dir = os.path.realpath(tmp_img_dir) if tmp_img_dir else None
+
+        try:
+            with pymupdf.open(file_path) as doc:
+                page_dimensions = [
+                    {
+                        "width": round(float(page.rect.width), 2),
+                        "height": round(float(page.rect.height), 2),
+                        "dpi": 72,
+                    }
+                    for page in doc
+                ]
+                chunks = _extract_digital_chunks(doc, include_images, tmp_img_dir)
+        except OcrError:
+            raise
+        except Exception as e:
+            raise OcrError(f"Error extracting born-digital PDF with PyMuPDF: {e}", EX_UNAVAILABLE)
+
+        if isinstance(chunks, str):
+            chunks = [{"metadata": {"page_number": 1}, "text": chunks, "page_boxes": []}]
+
+        assembled_pages = []
+        image_files = []
+        manifest_images = []
+        sequence = 0
+        img_link_re = re.compile(r'!\[([^\]]*)\]\(([^)]+?)(?:(\s+"[^"]*"))?\)')
+
+        for fallback_idx, chunk in enumerate(chunks):
+            meta = chunk.get("metadata") or {}
+            page_num = meta.get("page_number")
+            page_idx = (
+                page_num - 1
+                if isinstance(page_num, int) and page_num >= 1
+                else fallback_idx
+            )
+            page_dims = (
+                page_dimensions[page_idx]
+                if 0 <= page_idx < len(page_dimensions)
+                else None
+            )
+            page_md = chunk.get("text") or ""
+
+            if include_images and real_tmp_dir:
+                page_boxes = chunk.get("page_boxes") or []
+                rebuilt = []
+                last_end = 0
+                for match in img_link_re.finditer(page_md):
+                    raw_target = match.group(2).strip()
+                    resolved = os.path.realpath(raw_target)
+                    if not (
+                        resolved.startswith(real_tmp_dir + os.sep)
+                        and os.path.isfile(resolved)
+                    ):
+                        unquoted = urllib.parse.unquote(raw_target)
+                        resolved = os.path.realpath(unquoted)
+                        if not (
+                            resolved.startswith(real_tmp_dir + os.sep)
+                            and os.path.isfile(resolved)
+                        ):
+                            continue
+
+                    with open(resolved, "rb") as img_f:
+                        img_bytes = img_f.read()
+
+                    _, ext = os.path.splitext(resolved)
+                    ext = ext.lower() if ext else ".png"
+                    saved_filename = f"img-{sequence}{ext}"
+                    image_files.append((saved_filename, img_bytes))
+
+                    box = _match_page_box(page_boxes, match.start())
+                    bbox = None
+                    bbox_normalized = None
+                    raw_box = box.get("bbox") if isinstance(box, dict) else None
+                    if (
+                        isinstance(raw_box, (list, tuple))
+                        and len(raw_box) == 4
+                        and all(_is_number(v) for v in raw_box)
+                    ):
+                        bbox = {
+                            "top_left_x": round(float(raw_box[0]), 2),
+                            "top_left_y": round(float(raw_box[1]), 2),
+                            "bottom_right_x": round(float(raw_box[2]), 2),
+                            "bottom_right_y": round(float(raw_box[3]), 2),
+                        }
+                        if (
+                            page_dims is not None
+                            and page_dims["width"] > 0
+                            and page_dims["height"] > 0
+                        ):
+                            w = page_dims["width"]
+                            h = page_dims["height"]
+                            bbox_normalized = {
+                                "x0": round(bbox["top_left_x"] / w, 6),
+                                "y0": round(bbox["top_left_y"] / h, 6),
+                                "x1": round(bbox["bottom_right_x"] / w, 6),
+                                "y1": round(bbox["bottom_right_y"] / h, 6),
+                            }
+
+                    manifest_images.append({
+                        "id": saved_filename,
+                        "file": saved_filename,
+                        "page": page_idx,
+                        "sequence": sequence,
+                        "bbox": bbox,
+                        "bbox_normalized": bbox_normalized,
+                        "page_dimensions": page_dims,
+                    })
+
+                    if sidecar_dirname:
+                        encoded_dir = urllib.parse.quote(sidecar_dirname, safe="-._~")
+                        encoded_file = urllib.parse.quote(saved_filename, safe="-._~")
+                        rel_link = f"{encoded_dir}/{encoded_file}"
+                    else:
+                        rel_link = saved_filename
+
+                    rebuilt.append(page_md[last_end:match.start()])
+                    title_part = match.group(3) or ""
+                    rebuilt.append(f"![{match.group(1)}]({rel_link}{title_part})")
+                    last_end = match.end()
+                    sequence += 1
+
+                if last_end:
+                    rebuilt.append(page_md[last_end:])
+                    page_md = "".join(rebuilt)
+
+            assembled_pages.append(page_md)
+
+        md_out = "\n".join(assembled_pages).rstrip()
+        if md_out:
+            md_out += "\n"
+
+        manifest = None
+        if include_images and manifest_images:
+            manifest = {
+                "source": source_name,
+                "markdown": markdown_name,
+                "backend": "digital",
+                "model": f"pymupdf-{getattr(pymupdf, '__version__', 'unknown')}",
+                "images": manifest_images,
+            }
+
+        return md_out, image_files, manifest
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def resolve_input(pdf_file):
@@ -610,12 +1141,22 @@ def expand_pdf_args(raw_args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract text from a PDF using Mistral OCR and output as Markdown."
+        description="Extract text from a PDF as Markdown using Mistral OCR, Datalab Chandra, or PyMuPDF."
     )
     parser.add_argument("pdf_files", nargs="+", metavar="pdf_file",
                         help="PDF path(s) or glob patterns. Use '-' to read a single PDF from stdin.")
+    parser.add_argument("-b", "--backend", choices=BACKENDS, default=None,
+                        help="Extraction backend: mistral (default, Mistral OCR), chandra "
+                             "(Datalab Convert API), or digital (local born-digital Markdown via "
+                             "PyMuPDF). Also configurable via PDFOCR_BACKEND.")
+    parser.add_argument("--model", default=None,
+                        help="Backend model/mode override. For mistral: model ID (default: "
+                             f"{DEFAULT_MISTRAL_MODEL}). For chandra: Datalab mode "
+                             f"({', '.join(DATALAB_MODES)}; default: {DEFAULT_DATALAB_MODE}).")
     parser.add_argument("-o", "--output", nargs="?", const="AUTO",
-                        help="Output file. If flag given without value, derives name from input (input.pdf -> input-ocr.md). Default: stdout.")
+                        help="Output file. If flag given without value, derives name from input "
+                             "(input.pdf -> input-ocr.md, or input.md for --backend digital, "
+                             "or input.txt for -f). Default: stdout.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Enable verbose progress output.")
     parser.add_argument("-q", "--quiet", action="store_true",
@@ -623,12 +1164,16 @@ def main():
     parser.add_argument("--images", action="store_true",
                         help="Extract images into a sibling <output>.images/ directory with a "
                              "bounding-box manifest.json and rewrite Markdown links. Requires -o/--output.")
+    parser.add_argument("--describe", action="store_true",
+                        help="Include verbal descriptions of extracted images in the Markdown "
+                             "for downstream LLMs. Supported on mistral (bbox_annotation_format) "
+                             "and chandra (Datalab image captions).")
     parser.add_argument("--crush", action="store_true",
                         help="Compress extracted images in-place with imgcrush "
                              "(--no-backup --no-cache --quiet). Requires --images.")
     parser.add_argument("-f", "--fast", action="store_true",
                         help="Fast path: extract the embedded text layer with pdftotext "
-                             "instead of calling the OCR API. Outputs plain .txt, needs no "
+                             "instead of calling an OCR API. Outputs plain .txt, needs no "
                              "API key. You decide when the PDF's text layer is trustworthy.")
     parser.add_argument("-V", "--version", action="version", version=f"pdfocr {VERSION}")
     args = parser.parse_args()
@@ -639,8 +1184,20 @@ def main():
         logging.error("stdin ('-') can only be used once.")
         sys.exit(EX_USAGE)
 
+    if args.fast and args.backend is not None:
+        logging.error("--fast cannot be combined with --backend.")
+        sys.exit(EX_USAGE)
+
     if args.fast and args.images:
         logging.error("--images has no effect with --fast (no OCR is performed).")
+        sys.exit(EX_USAGE)
+
+    if args.fast and args.model is not None:
+        logging.error("--model has no effect with --fast.")
+        sys.exit(EX_USAGE)
+
+    if args.fast and args.describe:
+        logging.error("--describe has no effect with --fast.")
         sys.exit(EX_USAGE)
 
     if args.crush and not args.images:
@@ -650,6 +1207,44 @@ def main():
     if args.images and args.output is None:
         logging.error("--images requires -o/--output to write the sidecar images directory.")
         sys.exit(EX_USAGE)
+
+    backend = None
+    if not args.fast:
+        if args.backend is not None:
+            backend = args.backend
+        else:
+            env_backend = (os.getenv("PDFOCR_BACKEND") or "mistral").strip().lower()
+            if env_backend not in BACKENDS:
+                logging.error(
+                    f"Invalid PDFOCR_BACKEND '{env_backend}'. "
+                    f"Expected one of: {', '.join(BACKENDS)}."
+                )
+                sys.exit(EX_CONFIG)
+            backend = env_backend
+
+        if backend == "digital" and args.model is not None:
+            logging.error("--model is not supported with --backend digital.")
+            sys.exit(EX_USAGE)
+
+        if backend == "digital" and args.describe:
+            logging.error(
+                "--describe is not supported with --backend digital yet "
+                "(supported on mistral and chandra)."
+            )
+            sys.exit(EX_USAGE)
+
+        if backend == "chandra" and args.model is not None:
+            if args.model not in DATALAB_MODES:
+                logging.error(
+                    f"Invalid --model '{args.model}' for --backend chandra. "
+                    f"Expected one of: {', '.join(DATALAB_MODES)}."
+                )
+                sys.exit(EX_USAGE)
+            if args.model == "lite" and (args.images or args.describe):
+                logging.error(
+                    "Datalab 'lite' mode does not support --images or --describe."
+                )
+                sys.exit(EX_USAGE)
 
     pdf_files, expand_failed = expand_pdf_args(args.pdf_files)
     if not pdf_files:
@@ -664,13 +1259,27 @@ def main():
         logging.error("stdin ('-') can only be used once.")
         sys.exit(EX_USAGE)
 
+    datalab_api_key = None
     if not args.fast:
-        api_key = os.getenv("MISTRAL_API_KEY")
-        if not api_key:
-            logging.error("MISTRAL_API_KEY environment variable not set")
-            sys.exit(EX_CONFIG)
-        HEADERS["Authorization"] = f"Bearer {api_key}"
-        HEADERS["Accept"] = "application/json"
+        if backend == "mistral":
+            api_key = os.getenv("MISTRAL_API_KEY")
+            if not api_key:
+                logging.error("MISTRAL_API_KEY environment variable not set")
+                sys.exit(EX_CONFIG)
+            HEADERS["Authorization"] = f"Bearer {api_key}"
+            HEADERS["Accept"] = "application/json"
+        elif backend == "chandra":
+            datalab_api_key = os.getenv("DATALAB_API_KEY")
+            if not datalab_api_key:
+                logging.error("DATALAB_API_KEY environment variable not set")
+                sys.exit(EX_CONFIG)
+        elif backend == "digital":
+            if importlib.util.find_spec("pymupdf") is None:
+                logging.error(
+                    "PyMuPDF (pymupdf) not found. Install it with "
+                    "'.venv/bin/pip install pymupdf' (note: AGPL-3.0)."
+                )
+                sys.exit(EX_UNAVAILABLE)
 
     if args.crush and shutil.which("imgcrush") is None:
         logging.error(
@@ -687,7 +1296,7 @@ def main():
         sidecar_dir = None
         if args.output is not None:
             out_filename = (
-                derive_output_filename(pdf_file, fast=args.fast)
+                derive_output_filename(pdf_file, fast=args.fast, backend=backend or "mistral")
                 if args.output == "AUTO"
                 else args.output
             )
@@ -703,13 +1312,35 @@ def main():
             else:
                 source_name = "-" if pdf_file == "-" else os.path.basename(pdf_file)
                 markdown_name = os.path.basename(out_filename) if out_filename else None
-                ocr_text, image_files, manifest = process_pdf(
-                    read_path,
-                    include_images=args.images,
-                    sidecar_dir=sidecar_dir,
-                    source_name=source_name,
-                    markdown_name=markdown_name,
-                )
+                if backend == "mistral":
+                    ocr_text, image_files, manifest = process_pdf(
+                        read_path,
+                        include_images=args.images,
+                        sidecar_dir=sidecar_dir,
+                        source_name=source_name,
+                        markdown_name=markdown_name,
+                        model=args.model,
+                        describe=args.describe,
+                    )
+                elif backend == "chandra":
+                    ocr_text, image_files, manifest = process_chandra(
+                        read_path,
+                        api_key=datalab_api_key,
+                        include_images=args.images,
+                        sidecar_dir=sidecar_dir,
+                        source_name=source_name,
+                        markdown_name=markdown_name,
+                        mode=args.model,
+                        describe=args.describe,
+                    )
+                elif backend == "digital":
+                    ocr_text, image_files, manifest = process_digital(
+                        read_path,
+                        include_images=args.images,
+                        sidecar_dir=sidecar_dir,
+                        source_name=source_name,
+                        markdown_name=markdown_name,
+                    )
         except OcrError as e:
             logging.error(str(e))
             exit_code = e.code if len(args.pdf_files) == 1 else 1
