@@ -1,20 +1,28 @@
 """Black-box CLI tests: invoke the pdfocr script as a subprocess and
 check its exit codes and stdout/stderr, the same way a shell would."""
 
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
+import requests
 
 SCRIPT = Path(__file__).parent.parent / "pdfocr"
 
 EX_OK = 0
 EX_USAGE = 64
 EX_NOINPUT = 66
+EX_UNAVAILABLE = 69
 EX_CONFIG = 78
 
 
@@ -200,6 +208,340 @@ def test_empty_glob(tmp_path):
     result = run(["*.pdf", "-f"], env=env_without_api_key(tmp_path), cwd=tmp_path)
     assert result.returncode == EX_NOINPUT
     assert "matched no files" in result.stderr
+
+
+def load_pdfocr_module():
+    loader = SourceFileLoader("pdfocr_mod", str(SCRIPT))
+    spec = spec_from_loader("pdfocr_mod", loader)
+    mod = module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+@contextmanager
+def mock_mistral_api(responder):
+    """Run a local HTTP server mimicking Mistral API endpoints.
+
+    responder(method, path) -> (status_code, body, content_type)
+    where body may be a dict/list (JSON-encoded), str, or bytes.
+    """
+    requests_log = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _handle(self, method):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            requests_log.append((method, self.path))
+            status, body, content_type = responder(method, self.path)
+            if isinstance(body, (dict, list)):
+                payload = json.dumps(body).encode("utf-8")
+            elif isinstance(body, str):
+                payload = body.encode("utf-8")
+            else:
+                payload = body
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def do_DELETE(self):
+            self._handle("DELETE")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}", requests_log
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def env_with_mock_api(tmp_path, api_base):
+    env = env_without_api_key(tmp_path)
+    env["MISTRAL_API_KEY"] = "test-key"
+    env["MISTRAL_API_BASE"] = api_base
+    return env
+
+
+def test_api_error_402_includes_mistral_json_message(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        if method == "POST" and path == "/v1/files":
+            return 200, {"id": "file-123"}, "application/json"
+        if method == "GET" and path.startswith("/v1/files/file-123/url"):
+            return 200, {"url": "https://example.invalid/signed.pdf"}, "application/json"
+        if method == "POST" and path == "/v1/ocr":
+            return (
+                402,
+                {
+                    "object": "error",
+                    "message": "Monthly spend limit exceeded",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "3505",
+                },
+                "application/json",
+            )
+        if method == "DELETE" and path == "/v1/files/file-123":
+            return 200, {"deleted": True}, "application/json"
+        return 404, {"detail": "not found"}, "application/json"
+
+    with mock_mistral_api(responder) as (base_url, log):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert result.stdout == ""
+    assert "402 Client Error" in result.stderr
+    assert "Monthly spend limit exceeded (code: 3505)" in result.stderr
+    assert ("DELETE", "/v1/files/file-123") in log
+
+
+def test_api_error_upload_includes_detail_field(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        return 401, {"detail": "Invalid API key"}, "application/json"
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "Error uploading file:" in result.stderr
+    assert "Invalid API key" in result.stderr
+
+
+def test_api_error_validation_list_formatted(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        if method == "POST" and path == "/v1/files":
+            return 200, {"id": "file-1"}, "application/json"
+        if method == "GET" and path.startswith("/v1/files/file-1/url"):
+            return 200, {"url": "https://example.invalid/signed.pdf"}, "application/json"
+        if method == "POST" and path == "/v1/ocr":
+            return (
+                422,
+                {
+                    "detail": [
+                        {"loc": ["body", "document"], "msg": "Field required", "type": "missing"}
+                    ]
+                },
+                "application/json",
+            )
+        return 200, {"deleted": True}, "application/json"
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "body.document: Field required" in result.stderr
+
+
+def test_api_error_nested_error_and_redundant_code(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        return (
+            402,
+            {"error": {"message": "Insufficient credits", "code": "insufficient_credits"}},
+            "application/json",
+        )
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "Insufficient credits" in result.stderr
+    assert "(code:" not in result.stderr
+
+
+def test_api_error_skips_code_matching_http_status(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        return (
+            402,
+            {"message": "Workspace billing inactive", "code": 402},
+            "application/json",
+        )
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "Workspace billing inactive" in result.stderr
+    assert "(code: 402)" not in result.stderr
+
+
+def test_api_error_plain_text_body_collapsed_to_single_line(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        return 400, "upstream gateway rejected request\n  please retry", "text/plain"
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "upstream gateway rejected request please retry" in result.stderr
+
+
+def test_api_error_omits_html_body(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        return (
+            400,
+            "<!DOCTYPE html><html><body><h1>Bad Request</h1></body></html>",
+            "text/html; charset=utf-8",
+        )
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "400 Client Error" in result.stderr
+    assert "<html>" not in result.stderr
+    assert " — " not in result.stderr
+
+
+def test_api_error_empty_and_duplicate_reason_omit_separator(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    for body, ctype in [("", "text/plain"), ({"message": "Payment Required"}, "application/json")]:
+        with mock_mistral_api(lambda m, p, b=body, c=ctype: (402, b, c)) as (base_url, _):
+            result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+        assert result.returncode == EX_UNAVAILABLE
+        assert "402 Client Error" in result.stderr
+        assert " — " not in result.stderr
+
+
+def test_api_error_truncates_long_message(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    long_msg = "detail " * 80
+
+    with mock_mistral_api(lambda m, p: (400, {"message": long_msg}, "application/json")) as (
+        base_url,
+        _,
+    ):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_UNAVAILABLE
+    assert "..." in result.stderr
+    error_line = result.stderr.strip().splitlines()[-1]
+    assert len(error_line) < len(long_msg)
+
+
+def test_api_error_delete_warning_includes_detail(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+
+    def responder(method, path):
+        if method == "POST" and path == "/v1/files":
+            return 200, {"id": "file-99"}, "application/json"
+        if method == "GET" and path.startswith("/v1/files/file-99/url"):
+            return 200, {"url": "https://example.invalid/signed.pdf"}, "application/json"
+        if method == "POST" and path == "/v1/ocr":
+            return 200, {"pages": [{"markdown": "# Hello"}]}, "application/json"
+        if method == "DELETE" and path == "/v1/files/file-99":
+            return 403, {"message": "File already removed"}, "application/json"
+        return 404, {}, "application/json"
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_OK
+    assert result.stdout.strip() == "# Hello"
+    assert "Could not delete remote file file-99" in result.stderr
+    assert "File already removed" in result.stderr
+
+
+def test_format_request_error_without_response():
+    mod = load_pdfocr_module()
+    err = requests.exceptions.ConnectionError("connection refused")
+    assert mod.format_request_error(err) == "connection refused"
+
+
+def test_session_retries_preserve_final_http_response():
+    """raise_on_status=False lets exhausted 429/5xx retries reach raise_for_status()
+    with the API's response body intact."""
+    mod = load_pdfocr_module()
+    session = mod.create_session()
+    adapter = session.get_adapter("https://api.mistral.ai")
+    assert adapter.max_retries.raise_on_status is False
+
+    # Drive the real session with fast retries against a local 429 responder to
+    # confirm the exhausted 429 response body reaches format_request_error().
+    adapter.max_retries.total = 1
+    adapter.max_retries.backoff_factor = 0
+    http_adapter = session.get_adapter("http://")
+    http_adapter.max_retries.total = 1
+    http_adapter.max_retries.backoff_factor = 0
+
+    with mock_mistral_api(
+        lambda m, p: (429, {"message": "Service tier capacity exceeded"}, "application/json")
+    ) as (base_url, log):
+        with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+            resp = session.post(f"{base_url}/v1/ocr", json={})
+            resp.raise_for_status()
+
+    assert len(log) == 2
+    formatted = mod.format_request_error(exc_info.value)
+    assert "429 Client Error" in formatted
+    assert "Service tier capacity exceeded" in formatted
+
+
+def test_api_429_retries_then_succeeds(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    ocr_calls = 0
+
+    def responder(method, path):
+        nonlocal ocr_calls
+        if method == "POST" and path == "/v1/files":
+            return 200, {"id": "file-429"}, "application/json"
+        if method == "GET" and path.startswith("/v1/files/file-429/url"):
+            return 200, {"url": "https://example.invalid/signed.pdf"}, "application/json"
+        if method == "POST" and path == "/v1/ocr":
+            ocr_calls += 1
+            if ocr_calls == 1:
+                return 429, {"message": "Rate limit exceeded"}, "application/json"
+            return 200, {"pages": [{"markdown": "Recovered after 429"}]}, "application/json"
+        return 200, {"deleted": True}, "application/json"
+
+    with mock_mistral_api(responder) as (base_url, _):
+        result = run([str(pdf)], env=env_with_mock_api(tmp_path, base_url))
+
+    assert result.returncode == EX_OK
+    assert ocr_calls == 2
+    assert "Recovered after 429" in result.stdout
 
 
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")
