@@ -1971,6 +1971,87 @@ def test_real_ocr(tmp_path):
     assert result.stdout.strip() != ""
 
 
+def test_create_session_only_retries_post_on_429():
+    mod = load_pdfocr_module()
+    session = mod.create_session()
+    retry = session.get_adapter("https://api.mistral.ai").max_retries
+    assert retry.is_retry("POST", 429) is True
+    for code in (500, 502, 503, 504):
+        assert retry.is_retry("POST", code) is False
+        assert retry.is_retry("GET", code) is True
+
+
+def test_http_calls_pass_explicit_timeouts(tmp_path):
+    mod = load_pdfocr_module()
+    calls = []
+
+    class DummyResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"id": "f1", "url": "https://example.com/u"}
+
+    class DummySession:
+        def post(self, *args, **kwargs):
+            calls.append(("post", kwargs.get("timeout")))
+            return DummyResponse()
+
+        def get(self, *args, **kwargs):
+            calls.append(("get", kwargs.get("timeout")))
+            return DummyResponse()
+
+        def delete(self, *args, **kwargs):
+            calls.append(("delete", kwargs.get("timeout")))
+            return DummyResponse()
+
+    pdf = tmp_path / "t.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+    sess = DummySession()
+    mod.upload_file(str(pdf), sess)
+    mod.get_signed_url("f1", sess)
+    mod.process_ocr("https://example.com/u", sess)
+    mod.delete_file("f1", sess)
+    assert len(calls) == 4
+    assert all(timeout is not None for _, timeout in calls)
+
+
+def test_write_outputs_removes_stale_sidecar_when_no_images(tmp_path):
+    mod = load_pdfocr_module()
+    out_md = tmp_path / "doc.md"
+    sidecar = tmp_path / "doc.images"
+    sidecar.mkdir()
+    (sidecar / "old.png").write_bytes(b"old")
+
+    mod.write_outputs(str(out_md), "new text\n", sidecar_dir=str(sidecar), image_files=[], manifest=None)
+    assert out_md.read_text(encoding="utf-8") == "new text\n"
+    assert not sidecar.exists()
+
+
+def test_expand_pdf_args_accepts_literal_brackets(tmp_path):
+    mod = load_pdfocr_module()
+    lit = tmp_path / "report [final].pdf"
+    lit.write_bytes(b"%PDF-1.4\n%%EOF")
+    paths, had_failure = mod.expand_pdf_args([str(lit)])
+    assert paths == [str(lit)]
+    assert had_failure is False
+
+
+def test_single_quoted_glob_expanding_to_multiple_files_exits_1_on_failure(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+    (tmp_path / "b.pdf").write_bytes(b"%PDF-1.4\n%%EOF")
+    env = env_without_api_key(tmp_path)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    pdftotext = fake_bin / "pdftotext"
+    pdftotext.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    pdftotext.chmod(0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    res = run(["-f", "*.pdf"], env=env, cwd=tmp_path)
+    assert res.returncode == 1
+
+
 @pytest.mark.skipif(not HAS_REAL_KEY, reason="requires a real MISTRAL_API_KEY in ~/.env")
 def test_real_ocr_stdin(tmp_path):
     pdf_path = tmp_path / "hello.pdf"

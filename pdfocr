@@ -38,6 +38,9 @@ DATALAB_MODES = ("accurate", "balanced", "fast", "lite")
 DEFAULT_DATALAB_MODE = "accurate"
 DEFAULT_DATALAB_POLL_INTERVAL = 1.0
 DEFAULT_DATALAB_POLL_TIMEOUT = 600.0
+DEFAULT_HTTP_TIMEOUT = (10, 120)
+DEFAULT_HTTP_UPLOAD_TIMEOUT = (10, 300)
+DEFAULT_HTTP_OCR_TIMEOUT = (10, 600)
 
 PRESETS = {
     "text": {
@@ -270,9 +273,22 @@ def format_request_error(exc):
     return base
 
 
+class _SafePostRetry(Retry):
+    """Retry GET/HEAD/OPTIONS on 429/5xx, but only retry POST on 429.
+
+    A 429 means the API rejected the request before starting work; retrying
+    POST on 500/502/503/504 risks double-submitting paid OCR/upload jobs.
+    """
+
+    def is_retry(self, method, status_code, has_retry_after=False):
+        if method.upper() == "POST" and status_code != 429:
+            return False
+        return super().is_retry(method, status_code, has_retry_after=has_retry_after)
+
+
 def create_session():
     session = requests.Session()
-    retries = Retry(
+    retries = _SafePostRetry(
         total=5,
         backoff_factor=0.3,
         status_forcelist=[429, 500, 502, 503, 504],
@@ -290,14 +306,17 @@ def upload_file(file_path, session):
     data = {"purpose": "ocr"}
     with open(file_path, "rb") as file:
         files = {"file": (os.path.basename(file_path), file, "application/pdf")}
-        response = session.post(url, headers=HEADERS, data=data, files=files)
+        response = session.post(
+            url, headers=HEADERS, data=data, files=files,
+            timeout=DEFAULT_HTTP_UPLOAD_TIMEOUT,
+        )
         response.raise_for_status()
         return response.json()
 
 
 def get_signed_url(file_id, session):
     url = _api_url(f"/v1/files/{file_id}/url?expiry=24")
-    response = session.get(url, headers=HEADERS)
+    response = session.get(url, headers=HEADERS, timeout=DEFAULT_HTTP_TIMEOUT)
     response.raise_for_status()
     return response.json().get("url")
 
@@ -305,7 +324,7 @@ def get_signed_url(file_id, session):
 def delete_file(file_id, session):
     url = _api_url(f"/v1/files/{file_id}")
     try:
-        response = session.delete(url, headers=HEADERS)
+        response = session.delete(url, headers=HEADERS, timeout=DEFAULT_HTTP_TIMEOUT)
         response.raise_for_status()
         logger.debug(f"Deleted remote file {file_id}")
     except requests.exceptions.RequestException as e:
@@ -325,7 +344,9 @@ def process_ocr(signed_url, session, include_images=False, model=None, describe=
     if describe:
         payload["bbox_annotation_format"] = MISTRAL_BBOX_ANNOTATION_FORMAT
     headers = {**HEADERS, "Content-Type": "application/json"}
-    response = session.post(url, headers=headers, json=payload)
+    response = session.post(
+        url, headers=headers, json=payload, timeout=DEFAULT_HTTP_OCR_TIMEOUT
+    )
     response.raise_for_status()
     return response.json()
 
@@ -600,6 +621,8 @@ def crush_images(image_paths):
 def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None,
                   manifest=None, crush=False):
     tmp_dir = None
+    tmp_out = None
+    backup_dir = None
     try:
         if sidecar_dir is not None and manifest is not None:
             if os.path.exists(sidecar_dir) and not os.path.isdir(sidecar_dir):
@@ -624,18 +647,46 @@ def write_outputs(out_filename, ocr_text, sidecar_dir=None, image_files=None,
         elif sidecar_dir is not None:
             logger.debug("No images returned by OCR; skipping sidecar directory.")
 
-        with open(out_filename, "w", encoding="utf-8") as f:
+        out_parent = os.path.dirname(os.path.abspath(out_filename))
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=".pdfocr-out-", dir=out_parent, delete=False
+        ) as f:
+            tmp_out = f.name
             f.write(ocr_text)
+        os.replace(tmp_out, out_filename)
+        tmp_out = None
 
         if tmp_dir is not None:
             if os.path.isdir(sidecar_dir):
-                shutil.rmtree(sidecar_dir)
-            os.rename(tmp_dir, sidecar_dir)
+                parent_dir = os.path.dirname(os.path.abspath(sidecar_dir))
+                backup_dir = tempfile.mkdtemp(prefix=".pdfocr-bak-", dir=parent_dir)
+                os.rmdir(backup_dir)
+                os.rename(sidecar_dir, backup_dir)
+            try:
+                os.rename(tmp_dir, sidecar_dir)
+            except Exception:
+                if backup_dir is not None and os.path.isdir(backup_dir):
+                    os.rename(backup_dir, sidecar_dir)
+                    backup_dir = None
+                raise
             tmp_dir = None
+            if backup_dir is not None:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                backup_dir = None
             logger.debug(f"Wrote {len(image_files or [])} image(s) and manifest to {sidecar_dir}")
+        elif sidecar_dir is not None and manifest is None and os.path.isdir(sidecar_dir):
+            shutil.rmtree(sidecar_dir)
+            logger.debug(f"Removed stale sidecar directory {sidecar_dir}")
     finally:
+        if tmp_out and os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
         if tmp_dir and os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
+        if backup_dir and os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def extract_text_layer(file_path):
@@ -661,8 +712,11 @@ def extract_text_layer(file_path):
 
 
 def process_pdf(file_path, include_images=False, sidecar_dir=None,
-                source_name=None, markdown_name=None, model=None, describe=False):
-    session = create_session()
+                source_name=None, markdown_name=None, model=None, describe=False,
+                session=None):
+    owns_session = session is None
+    if owns_session:
+        session = create_session()
     file_id = None
     try:
         logger.debug("Uploading file...")
@@ -708,6 +762,8 @@ def process_pdf(file_path, include_images=False, sidecar_dir=None,
     finally:
         if file_id:
             delete_file(file_id, session)
+        if owns_session:
+            session.close()
 
 
 def _infer_page_from_filename(name):
@@ -780,8 +836,25 @@ def assemble_chandra_output(result_data, include_images=False, sidecar_dir=None,
 
 
 def process_chandra(file_path, api_key, include_images=False, sidecar_dir=None,
-                    source_name=None, markdown_name=None, mode=None, describe=False):
-    session = create_session()
+                    source_name=None, markdown_name=None, mode=None, describe=False,
+                    session=None):
+    owns_session = session is None
+    if owns_session:
+        session = create_session()
+    try:
+        return _run_chandra(
+            file_path, api_key, session,
+            include_images=include_images, sidecar_dir=sidecar_dir,
+            source_name=source_name, markdown_name=markdown_name,
+            mode=mode, describe=describe,
+        )
+    finally:
+        if owns_session:
+            session.close()
+
+
+def _run_chandra(file_path, api_key, session, include_images=False, sidecar_dir=None,
+                 source_name=None, markdown_name=None, mode=None, describe=False):
     headers = {"X-API-Key": api_key, "Accept": "application/json"}
     effective_mode = mode or DEFAULT_DATALAB_MODE
     poll_interval = float(os.getenv("DATALAB_POLL_INTERVAL") or DEFAULT_DATALAB_POLL_INTERVAL)
@@ -799,7 +872,10 @@ def process_chandra(file_path, api_key, include_images=False, sidecar_dir=None,
     try:
         with open(file_path, "rb") as f:
             files = {"file": (os.path.basename(file_path), f, "application/pdf")}
-            resp = session.post(submit_url, headers=headers, data=form_data, files=files)
+            resp = session.post(
+                submit_url, headers=headers, data=form_data, files=files,
+                timeout=DEFAULT_HTTP_UPLOAD_TIMEOUT,
+            )
             resp.raise_for_status()
             submit_data = resp.json()
     except requests.exceptions.RequestException as e:
@@ -824,7 +900,7 @@ def process_chandra(file_path, api_key, include_images=False, sidecar_dir=None,
     result_data = None
     while True:
         try:
-            poll_resp = session.get(check_url, headers=headers)
+            poll_resp = session.get(check_url, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT)
             poll_resp.raise_for_status()
             poll_data = poll_resp.json()
         except requests.exceptions.RequestException as e:
@@ -842,7 +918,7 @@ def process_chandra(file_path, api_key, include_images=False, sidecar_dir=None,
                 logger.debug("Downloading completed result from signed result_url...")
                 try:
                     # Signed download URLs must be fetched without X-API-Key.
-                    dl_resp = session.get(result_url)
+                    dl_resp = session.get(result_url, timeout=DEFAULT_HTTP_UPLOAD_TIMEOUT)
                     dl_resp.raise_for_status()
                     result_data = dl_resp.json()
                 except requests.exceptions.RequestException as e:
@@ -1133,7 +1209,7 @@ def expand_pdf_args(raw_args):
             continue
 
         candidates = []
-        if _is_glob(arg):
+        if not os.path.isfile(arg) and _is_glob(arg):
             recursive = "**" in arg
             matches = sorted(globmod.glob(arg, recursive=recursive))
             if not matches:
@@ -1341,85 +1417,93 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     exit_code = 1 if expand_failed else EX_OK
-    for pdf_file in pdf_files:
-        out_filename = None
-        sidecar_dir = None
-        if args.output is not None:
-            out_filename = (
-                derive_output_filename(pdf_file, fast=args.fast, backend=backend or "mistral")
-                if args.output == "AUTO"
-                else args.output
-            )
-            if args.images:
-                sidecar_dir = derive_images_dir(out_filename)
-
-        read_path, cleanup = resolve_input(pdf_file)
-        image_files = []
-        manifest = None
-        try:
-            if args.fast:
-                ocr_text = extract_text_layer(read_path)
-            else:
-                source_name = "-" if pdf_file == "-" else os.path.basename(pdf_file)
-                markdown_name = os.path.basename(out_filename) if out_filename else None
-                if backend == "mistral":
-                    ocr_text, image_files, manifest = process_pdf(
-                        read_path,
-                        include_images=args.images,
-                        sidecar_dir=sidecar_dir,
-                        source_name=source_name,
-                        markdown_name=markdown_name,
-                        model=args.model,
-                        describe=args.describe,
-                    )
-                elif backend == "chandra":
-                    ocr_text, image_files, manifest = process_chandra(
-                        read_path,
-                        api_key=datalab_api_key,
-                        include_images=args.images,
-                        sidecar_dir=sidecar_dir,
-                        source_name=source_name,
-                        markdown_name=markdown_name,
-                        mode=args.model,
-                        describe=args.describe,
-                    )
-                elif backend == "digital":
-                    ocr_text, image_files, manifest = process_digital(
-                        read_path,
-                        include_images=args.images,
-                        sidecar_dir=sidecar_dir,
-                        source_name=source_name,
-                        markdown_name=markdown_name,
-                    )
-        except OcrError as e:
-            logging.error(str(e))
-            exit_code = e.code if len(args.pdf_files) == 1 else 1
-            continue
-        finally:
-            if cleanup:
-                cleanup()
-
-        if out_filename is not None:
-            try:
-                write_outputs(
-                    out_filename,
-                    ocr_text,
-                    sidecar_dir=sidecar_dir,
-                    image_files=image_files,
-                    manifest=manifest,
-                    crush=args.crush,
+    single_input = len(pdf_files) == 1 and not expand_failed
+    http_session = create_session() if (not args.fast and backend in ("mistral", "chandra")) else None
+    try:
+        for pdf_file in pdf_files:
+            out_filename = None
+            sidecar_dir = None
+            if args.output is not None:
+                out_filename = (
+                    derive_output_filename(pdf_file, fast=args.fast, backend=backend or "mistral")
+                    if args.output == "AUTO"
+                    else args.output
                 )
-                logger.debug(f"OCR output written to {out_filename}")
+                if args.images:
+                    sidecar_dir = derive_images_dir(out_filename)
+
+            read_path, cleanup = resolve_input(pdf_file)
+            image_files = []
+            manifest = None
+            try:
+                if args.fast:
+                    ocr_text = extract_text_layer(read_path)
+                else:
+                    source_name = "-" if pdf_file == "-" else os.path.basename(pdf_file)
+                    markdown_name = os.path.basename(out_filename) if out_filename else None
+                    if backend == "mistral":
+                        ocr_text, image_files, manifest = process_pdf(
+                            read_path,
+                            include_images=args.images,
+                            sidecar_dir=sidecar_dir,
+                            source_name=source_name,
+                            markdown_name=markdown_name,
+                            model=args.model,
+                            describe=args.describe,
+                            session=http_session,
+                        )
+                    elif backend == "chandra":
+                        ocr_text, image_files, manifest = process_chandra(
+                            read_path,
+                            api_key=datalab_api_key,
+                            include_images=args.images,
+                            sidecar_dir=sidecar_dir,
+                            source_name=source_name,
+                            markdown_name=markdown_name,
+                            mode=args.model,
+                            describe=args.describe,
+                            session=http_session,
+                        )
+                    elif backend == "digital":
+                        ocr_text, image_files, manifest = process_digital(
+                            read_path,
+                            include_images=args.images,
+                            sidecar_dir=sidecar_dir,
+                            source_name=source_name,
+                            markdown_name=markdown_name,
+                        )
             except OcrError as e:
                 logging.error(str(e))
-                exit_code = e.code if len(args.pdf_files) == 1 else 1
+                exit_code = e.code if single_input else 1
                 continue
-            except OSError as e:
-                logging.error(f"Error writing output for {out_filename}: {e}")
-                exit_code = EX_CANTCREAT if len(args.pdf_files) == 1 else 1
-                continue
-        else:
-            print(ocr_text)
+            finally:
+                if cleanup:
+                    cleanup()
+
+            if out_filename is not None:
+                try:
+                    write_outputs(
+                        out_filename,
+                        ocr_text,
+                        sidecar_dir=sidecar_dir,
+                        image_files=image_files,
+                        manifest=manifest,
+                        crush=args.crush,
+                    )
+                    logger.debug(f"OCR output written to {out_filename}")
+                except OcrError as e:
+                    logging.error(str(e))
+                    exit_code = e.code if single_input else 1
+                    continue
+                except OSError as e:
+                    logging.error(f"Error writing output for {out_filename}: {e}")
+                    exit_code = EX_CANTCREAT if single_input else 1
+                    continue
+            else:
+                print(ocr_text)
+    finally:
+        if http_session is not None:
+            http_session.close()
 
     sys.exit(exit_code)
 
