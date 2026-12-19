@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 BACKENDS = ("mistral", "chandra", "digital")
 DEFAULT_MISTRAL_MODEL = "mistral-ocr-latest"
