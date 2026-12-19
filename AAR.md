@@ -2,6 +2,21 @@
 
 Continuous improvement log. Each session ends with a brief review: what went well, what didn't go well, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
 
+## 2026-12-19 — v1.6.1 release
+
+**What went well:**
+- Merged `origin/master` first so backlog notes were not dropped, then merged Phase 1+2, bumped `VERSION` to `1.6.1`, tagged, and pinned in `pdftools` `v1.1.5`.
+- pytest excluding `real_ocr`: 66 passed, 5 skipped.
+
+**What didn't go well:**
+- The feature branch was one docs commit behind `origin/master` until the pre-PR merge.
+
+**What we'll do differently:**
+- Merge or rebase the default branch before opening a tool PR if the feature branch is behind.
+- Phase 3A `hooks/pre-commit` is now unblocked.
+
+---
+
 ## 2026-12-18 — HTTP timeouts, POST retry policy, atomic outputs, shared session
 
 **What went well:**
