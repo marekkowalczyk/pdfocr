@@ -32,6 +32,8 @@ See [README.md](README.md) for installation, usage, and configuration — this f
 .venv/bin/python -m pytest tests/ -k "not real_ocr"    # skip real-API tests
 ```
 
+`hooks/pre-commit` runs the same pytest selection, excluding `real_ocr`. Install it with `bash hooks/install.sh`.
+
 Most tests need no network access or API key. Two (`test_real_ocr`, `test_real_ocr_stdin`) hit the real Mistral API and are skipped automatically unless `~/.env` exists — each costs a small amount ($4/1000 pages). Run the suite before tagging a release, and whenever exit-code or argument-parsing logic changes.
 
 ## Backlog
