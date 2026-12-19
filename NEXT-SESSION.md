@@ -1,6 +1,6 @@
 # Next Session
 
-**Released on GitHub as [`v1.6.1`](https://github.com/marekkowalczyk/pdfocr/releases/tag/v1.6.1)** (2026-12-19, pinned in `pdftools` [`v1.1.5`](https://github.com/marekkowalczyk/pdftools/releases/tag/v1.1.5)).
+**Released on GitHub as [`v1.6.1`](https://github.com/marekkowalczyk/pdfocr/releases/tag/v1.6.1)** (2026-12-19, pinned in `pdftools` [`v1.1.6`](https://github.com/marekkowalczyk/pdftools/releases/tag/v1.1.6)).
 
 `v1.6.1` keeps the `v1.6.0` multi-backend / preset surface and adds HTTP timeouts, POST retry only on `429`, atomic markdown/sidecar writes, literal glob-like filenames, and a shared `requests.Session` across a batch. pytest excluding `real_ocr`: 66 passed, 5 skipped.
 
