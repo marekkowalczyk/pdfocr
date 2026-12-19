@@ -12,6 +12,7 @@ Next concrete steps when picking back up:
 - Optionally install PyMuPDF (`~/repos/pdfocr/.venv/bin/pip install pymupdf`, AGPL-3.0) for `-p digital` / `-b digital` and add `DATALAB_API_KEY` to `.env` for `-p best` / `-b chandra`.
 - Smoke-test `-p digital`, `-p ocr`, and `-p best` (plus `--crush`) on real documents and compare output quality.
 - Revisit the standalone `manifest.json` VLM enricher in `BACKLOG.md` if native `--describe` annotations need richer figure descriptions or structured SVG/Mermaid reconstructions.
+- Review the 2026-12-16 downstream ingestion field notes added to `BACKLOG.md` (`--triage`, clean text-only `--describe` without dangling links, `--page-markers`, `--pages`, 401/402 vs. 429/5xx exit separation, `--manifest` provenance/cache, plus small `load_dotenv`/`--layout` papercuts and explicit non-goals) when scoping `v1.7.0`.
 
 ## System note
 

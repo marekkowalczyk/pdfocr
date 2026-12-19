@@ -44,6 +44,13 @@ born-digital images from `--backend digital`:
 - Optionally extracts true native PDF vector paths (`page.get_drawings()` /
   cropped SVG) for born-digital vector figures without VLM redrawing.
 
+*Field validation (2026-12-16):* This remains the highest-ROI next milestone.
+On exhibit-heavy born-digital books, plain `pdftotext` dropped all structured
+tables (`0` Markdown tables) while full-book cloud OCR recovered >1,200 Markdown
+table lines and 60+ figure descriptions — showing how much value an offline
+`--backend digital` pass plus selective `manifest.json` VLM enrichment would
+unlock without paying for full-book cloud OCR.
+
 ## Milestone: OCR model
 
 ### Opt-in support for OCR 4 block-level / document annotations
@@ -129,11 +136,122 @@ real PDFs (dense charts + mixed-resolution scans) side by side through:
 
 ## Milestone: Output quality
 
-### Cache/skip unchanged files
+### Cache/skip unchanged files & always-available provenance (`--manifest`)
 
 Re-running `pdfocr` on the same file re-uploads and re-OCRs it every
-time, at full API cost. A content-hash-based cache (skip or reuse prior
-output for an unchanged file) could avoid redundant spend.
+time, at full API cost (downstream ingestion workflows have already hit
+duplicate full-book re-OCR runs on unchanged PDFs). Two related upgrades:
+- A content-hash-based cache (`sha256` of input PDF + backend + model + flags)
+  to skip or reuse prior output for unchanged files.
+- Allow `--manifest` even when `--images` is not passed (or when zero images
+  are extracted), recording input `sha256`, page count, `pdfocr` version,
+  backend, model, and extracted word count. This gives downstream consumers
+  machine-readable provenance and enables automated word-retention baselines
+  without writing image sidecars.
+
+## Milestone: Triage, slicing, and text-only workflows (field notes: 2026-12-16)
+
+Lessons distilled from heavy downstream PDF ingestion (born-digital books,
+scanned books, slide decks, and text-only Markdown knowledge libraries). Listed
+roughly in priority order after the `manifest.json` enricher above.
+
+### 1. Read-only `--triage` / `--probe` mode (advisory, never silent auto-routing)
+
+Downstream users currently shell out manually to `pdfinfo` + `pdftotext` before
+picking a preset, and naive 2-page probes still misclassify real PDFs:
+- **Blank opening pages:** Calibre-converted ebooks often have cover/blank
+  pages on pp. 1–3 with usable text starting around p. 4.
+- **Corrupted embedded text layers:** Scanner-generated PDFs (e.g. ScanSnap)
+  often embed an OCR text layer whose word spacing is broken — "has text" is
+  true, but the text layer is unusable.
+- **Exhibit-heavy born-digital PDFs:** Clean embedded text can coexist with
+  dozens of vector diagrams and multi-column tables that plain text extraction
+  flattens away.
+- **Mixed-mode scans:** Scanners frequently emit 600 ppi bitonal figure pages
+  alongside 100–150 ppi RGB prose pages with soft masks (see reference note
+  below).
+
+Add a fast, offline `pdfocr --triage [--json] input.pdf` (using `pymupdf` /
+`pdfinfo` when available) that samples opening + mid-document pages and reports:
+page count, creator/producer, tagged status, embedded text density, a basic
+space-corruption signal, raster/vector graphic counts, per-page PPI + soft-mask
+counts, and a **suggested preset** (`-p text`, `-p digital`, `-p ocr`, or
+`-p best`). Keep backend selection explicit — never auto-switch silently.
+
+### 2. Clean text-only `--describe` output + `--images-dir DIR`
+
+- In `_rewrite_markdown_image_links()`, running `--describe` *without*
+  `--images` currently leaves raw broken links (`![...](img-0.jpeg)`) above
+  each `> **[Image (...)]:**` blockquote. Downstream text-only Markdown
+  consumers end up manually stripping 60+ dead local links per book. When
+  `--images` is omitted (or behind an explicit `--strip-image-links` flag),
+  replace the dangling image link cleanly with the description blockquote alone.
+- Add `--images-dir DIR` so callers can write `-o` Markdown to one path while
+  keeping `<stem>.images/` and `manifest.json` in a separate staging directory
+  (e.g. `/tmp`) outside a text-only git repo.
+
+### 3. Opt-in `--page-markers` (`<!-- page N -->`)
+
+Both `assemble_ocr_output()` and `process_digital()` already iterate page by
+page with `page_idx` available, then discard page boundaries via
+`"\n".join(assembled_pages)`. Downstream visual spot-checks (`pdftoppm -f N -l N`)
+and print-page verification constantly need to map a Markdown passage or figure
+back to its 1-indexed PDF page number. An opt-in `--page-markers` flag (off by
+default) solves this cheaply without changing default output.
+
+### 4. Page-range selection (`--pages 16-18,22`)
+
+`pdfocr` currently always processes the entire PDF. Adding `--pages` unlocks:
+- Cheap 2–3 page trials before paying to OCR a 300-page book.
+- Targeted figure/table spot-checks without re-running the whole file.
+- Selective escalation: run `-p digital` on a mostly born-digital book and
+  escalate only the dense-table or scanned-plate pages to `-p best` (`chandra`).
+
+### 5. Distinguish auth/billing HTTP errors (401/402) from transient 429/5xx + optional `--backend tesseract`
+
+- `create_session()` retries `429, 500, 502, 503, 504`, but all HTTP failures
+  currently collapse to `EX_UNAVAILABLE` (`69`). Distinguishing non-retryable
+  auth/billing errors (e.g., HTTP `401`/`402` when API credits run out —
+  exiting `EX_CONFIG` `78` or a dedicated code with a hint toward `--backend
+  chandra` / `--backend digital`) from transient rate-limit/server errors
+  (`EX_TEMPFAIL` `75`) lets calling scripts branch cleanly between "retry later"
+  and "switch backend / top up credits."
+- Consider an optional `--backend tesseract` (same zero-core-dep pattern as
+  `-f`/`pdftotext` and `pymupdf`) wrapping `pdftoppm -png -r 300` + `tesseract
+  --psm 6` (with safe relative/cwd paths to avoid Leptonica's absolute-PNG-path
+  bug) as a tested offline fallback when cloud OCR is unavailable or exhausted.
+
+## Small papercuts to fix
+
+- **`load_dotenv()` vs. `README.md`:** `README.md` states that keys are read
+  from `~/.env` or "a `.env` in the working directory," while `pdfocr` calls
+  bare `load_dotenv()` (which searches upward from the script's real file path,
+  as noted in `CLAUDE.md`). Switch to `load_dotenv(find_dotenv(usecwd=True))`
+  (or align the README explicitly) so code and docs agree, and update
+  `no_real_dotenv` in `tests/test_pdfocr.py` accordingly.
+- **Optional `--layout` for `-f`/`--fast`:** `extract_text_layer()` runs
+  `pdftotext -enc UTF-8` without `-layout`, which collapses tables and
+  multi-column pages. An opt-in `--layout` flag for `-f` preserves column
+  alignment when plain `.txt` is specifically wanted.
+
+## Design boundaries (explicit non-goals)
+
+Keep `pdfocr` small, predictable, and Unix-friendly by keeping these **out** of
+the tool:
+
+- **No book-specific prose cleanup heuristics:** Do not add automatic stripping
+  of running headers/footers, bare page numbers, lone chapter plates, spaced
+  section numbers (e.g. InDesign `2 .1`), FrameMaker de-kerning, TOC heading
+  recovery, or hard-wrap joining. Field experience across multiple long books
+  showed these heuristics are brittle and silently over-delete real structure
+  (forewords, glossaries, chapter openings). Keep `pdfocr` faithful to the
+  extracted output and leave cleanup to downstream passes.
+- **No silent automatic backend switching:** A clean text layer does not prove
+  plain extraction is right (exhibit-heavy born-digital PDFs still lose tables
+  and figures). Report signals via `--triage`; keep backend choice explicit.
+- **No downstream library policy:** Frontmatter schemas, confidentiality
+  registers, quotation verification, and knowledge-graph rules belong in
+  downstream consumers and skills, not in a general-purpose PDF CLI.
 
 ## Reference: native page extraction vs. re-rendering
 
