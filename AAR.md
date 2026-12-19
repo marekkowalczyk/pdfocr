@@ -2,6 +2,22 @@
 
 Continuous improvement log. Each session ends with a brief review: what went well, what didn't go well, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
 
+## 2026-12-18 — HTTP timeouts, POST retry policy, atomic outputs, shared session
+
+**What went well:**
+- Existing tests already required POST retry on `429`, so `_SafePostRetry` blocks POST retries on 5xx while keeping rate-limit retry.
+- pytest (excluding `real_ocr`) stayed green: 66 passed, 5 skipped.
+
+**What didn't go well:**
+- Image "byte streaming" does not fit: Mistral/Datalab return base64 inside JSON.
+- `VERSION` is still `1.6.0`.
+
+**What we'll do differently:**
+- Do not retry OCR `POST` on 5xx; a timeout after the server accepted the job is not a safe replay.
+- Patch-bump `VERSION` only with the `pdftools` BOM.
+
+---
+
 ## 2026-12-13 — Multi-backend OCR, `--describe`, use-case presets, and v1.6.0 release
 
 **What went well:**
