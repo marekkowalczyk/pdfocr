@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run the unit suite before every commit, excluding live OCR tests.
+# Install with: bash hooks/install.sh
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    PY="$REPO_ROOT/.venv/bin/python"
+elif [ -x "$REPO_ROOT/.venv/bin/python3" ]; then
+    PY="$REPO_ROOT/.venv/bin/python3"
+else
+    PY="python3"
+fi
+
+exec "$PY" -m pytest "$REPO_ROOT/tests" -k "not real_ocr"
