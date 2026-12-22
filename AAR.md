@@ -1,5 +1,16 @@
 # After Action Review
 
+## 2026-12-21 — Phase 3A patch bump to 1.6.2
+
+**What went well:**
+- Phase 3A was hooks-only and already on `master`; this sitting only bumps `VERSION` for the tag and suite pin.
+
+**What we'll do differently:**
+- Cut the tool tag and suite BOM in the same sitting after the VERSION bump merges.
+
+---
+
+
 Continuous improvement log. Each session ends with a brief review: what went well, what didn't go well, what to change. This is the POOGI (Process Of Ongoing Improvement) record for this project.
 
 ## 2026-12-19 — v1.6.1 release
