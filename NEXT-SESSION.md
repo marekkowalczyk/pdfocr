@@ -1,11 +1,11 @@
 # Next Session
 
-**Published release is [`v1.6.2`](https://github.com/marekkowalczyk/pdfocr/releases/tag/v1.6.2).** Suite [`v1.1.6`](https://github.com/marekkowalczyk/pdftools/releases/tag/v1.1.6) still pins `v1.6.1` until the `v1.1.7` BOM merges.
+**Published release is [`v1.6.2`](https://github.com/marekkowalczyk/pdfocr/releases/tag/v1.6.2),** pinned in `pdftools` [`v1.1.7`](https://github.com/marekkowalczyk/pdftools/releases/tag/v1.1.7).
 
 Phase 3A added `hooks/pre-commit` (pytest excluding `real_ocr`) and `hooks/install.sh`. `v1.6.2` is tagged and published.
 
 Next concrete steps when picking back up:
-- Suite pin for `v1.6.2` is in [pdftools #24](https://github.com/marekkowalczyk/pdftools/pull/24). After that BOM merges and is tagged, update this file's suite pin. Do not start Phase 3B until that pin lands.
+- `v1.6.2` is pinned in `pdftools` `v1.1.7`. Phase 3B (`--pages`, `-j`/`--jobs`) stays on a later sitting.
 - On macOS, run `pdftools update && pdftools doctor pdfocr` to pull the pinned release and verify optional dependencies.
 - Optionally install PyMuPDF (`~/repos/pdfocr/.venv/bin/pip install pymupdf`, AGPL-3.0) for `-p digital` / `-b digital` and add `DATALAB_API_KEY` to `.env` for `-p best` / `-b chandra`.
 - Smoke-test `-p digital`, `-p ocr`, and `-p best` (plus `--crush`) on real documents and compare output quality.
