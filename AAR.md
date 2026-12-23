@@ -1,5 +1,15 @@
 # After Action Review
 
+## 2026-12-22 — Tag and publish v1.6.2
+
+**What went well:**
+- Tagged `master` at `e38bc5f` after `VERSION` was already `1.6.2`, then published the GitHub Release.
+
+**What we'll do differently:**
+- Keep the suite pin update until `pdftools` `v1.1.7` is tagged. The tool tag alone does not move `VERSIONS`.
+
+---
+
 ## 2026-12-21 — Phase 3A patch bump to 1.6.2
 
 **What went well:**
